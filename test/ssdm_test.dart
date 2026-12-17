@@ -233,6 +233,41 @@ void main() {
       const other = 'https://example.com/file.zip';
       expect(chunkUrlFor(other, 0, 99), other);
     });
+    test('matchFormat picks same height, closest fallback, best audio', () {
+      VideoFormat v(int h) => VideoFormat(
+        label: '${h}p',
+        url: 'https://gv.example/$h',
+        height: h,
+        container: 'mp4',
+      );
+      VideoFormat a(int kbps) => VideoFormat(
+        label: 'Audio $kbps',
+        url: 'https://gv.example/a$kbps',
+        bitrate: kbps * 1000,
+        container: 'm4a',
+        audioOnly: true,
+      );
+      final formats = [v(1080), v(720), v(360), a(64), a(128)];
+      // Same height wins.
+      expect(
+        matchFormat(formats, height: 720, audioOnly: false)?.url,
+        'https://gv.example/720',
+      );
+      // Missing height falls back to closest (480 -> 360 is 120 away,
+      // 720 is 240 away).
+      expect(
+        matchFormat(formats, height: 480, audioOnly: false)?.height,
+        360,
+      );
+      // Audio pick is highest bitrate, ignores video formats.
+      expect(
+        matchFormat(formats, audioOnly: true)?.url,
+        'https://gv.example/a128',
+      );
+      // No qualifying format -> null.
+      expect(matchFormat([a(64)], height: 720, audioOnly: false), isNull);
+      expect(matchFormat([v(720)], audioOnly: true), isNull);
+    });
     test('parseGenericHtml finds mp4/m3u8', () {
       const html =
           '<video src="https://cdn.example/a.mp4"></video>'
