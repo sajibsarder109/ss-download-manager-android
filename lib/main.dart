@@ -86,11 +86,46 @@ List<String> expandBatchPattern(String pattern) {
 
 bool isBatchPattern(String s) => RegExp(r'\[\d+-\d+\]').hasMatch(s);
 
+/// Make a filesystem-safe file name.
+///
+/// Truncation is by UTF-8 byte length, not character count: filesystems
+/// limit names to 255 bytes and e.g. Bengali characters take 3 bytes each,
+/// so a 180-character Bengali title overflowed and file creation failed
+/// with PathNotFoundException. The cap is 110 bytes total (leaving room for
+/// the ".ssdm.part" suffix and " (1)" de-duplication), the extension is
+/// preserved, and a multi-byte character is never split.
 String sanitizeFileName(String name) {
-  var out = name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+  const maxBytes = 110;
+  var out = name
+      .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_')
+      .trim()
+      .replaceAll(RegExp(r'[. ]+$'), '');
   if (out.isEmpty) out = 'download';
-  if (out.length > 180) out = out.substring(0, 180);
-  return out;
+  if (utf8.encode(out).length <= maxBytes) return out;
+  // Split off a plausible extension so it survives truncation.
+  var stem = out;
+  var ext = '';
+  final dot = out.lastIndexOf('.');
+  if (dot > 0) {
+    final candidate = out.substring(dot);
+    if (candidate.length <= 11 && !candidate.contains(' ')) {
+      stem = out.substring(0, dot);
+      ext = candidate;
+    }
+  }
+  final budget = maxBytes - utf8.encode(ext).length;
+  final buf = StringBuffer();
+  var used = 0;
+  for (final rune in stem.runes) {
+    final ch = String.fromCharCode(rune);
+    final len = utf8.encode(ch).length;
+    if (used + len > budget) break;
+    buf.write(ch);
+    used += len;
+  }
+  var truncated = buf.toString().trim().replaceAll(RegExp(r'[. ]+$'), '');
+  if (truncated.isEmpty) truncated = 'download';
+  return '$truncated$ext';
 }
 
 String fileNameFromUrl(String url) {
@@ -280,7 +315,11 @@ class DownloadItem {
   final String id;
   String url;
   String fileName;
-  int totalBytes; // -1 unknown
+  int totalBytes; // -1 unknown; includes audioBytes when paired
+  String? audioUrl; // paired audio stream to mux in (YouTube adaptive)
+  int audioBytes; // expected audio size, 0 unknown/none
+  int audioDownloaded = 0;
+  int videoBytes; // size of the main (video) stream alone, -1 unknown
   List<Segment> segments;
   DlStatus status;
   String? error;
@@ -306,9 +345,14 @@ class DownloadItem {
     this.dirPath,
     required this.createdAt,
     this.connections = 4,
+    this.audioUrl,
+    this.audioBytes = 0,
+    this.audioDownloaded = 0,
+    this.videoBytes = -1,
   }) : segments = segments ?? [];
 
-  int get downloadedBytes => segments.fold(0, (a, s) => a + s.downloaded);
+  int get downloadedBytes =>
+      segments.fold(0, (a, s) => a + s.downloaded) + audioDownloaded;
   double get progress =>
       totalBytes > 0 ? (downloadedBytes / totalBytes).clamp(0, 1) : 0;
   String get category => categoryForFile(fileName);
@@ -336,6 +380,10 @@ class DownloadItem {
     'dirPath': dirPath,
     'createdAt': createdAt,
     'connections': connections,
+    'audioUrl': audioUrl,
+    'audioBytes': audioBytes,
+    'audioDownloaded': audioDownloaded,
+    'videoBytes': videoBytes,
   };
 
   factory DownloadItem.fromJson(Map<String, dynamic> j) {
@@ -360,6 +408,10 @@ class DownloadItem {
       dirPath: j['dirPath'] as String?,
       createdAt: (j['createdAt'] as num?)?.toInt() ?? 0,
       connections: (j['connections'] as num?)?.toInt() ?? 4,
+      audioUrl: j['audioUrl'] as String?,
+      audioBytes: (j['audioBytes'] as num?)?.toInt() ?? 0,
+      audioDownloaded: (j['audioDownloaded'] as num?)?.toInt() ?? 0,
+      videoBytes: (j['videoBytes'] as num?)?.toInt() ?? -1,
     );
   }
 }
@@ -488,7 +540,12 @@ class DownloadManager extends ChangeNotifier {
 
   bool isDuplicate(String url) => items.any((i) => i.url == url);
 
-  DownloadItem add(String url, {String? fileName}) {
+  DownloadItem add(
+    String url, {
+    String? fileName,
+    String? audioUrl,
+    int? audioBytes,
+  }) {
     final item = DownloadItem(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       url: url,
@@ -496,6 +553,8 @@ class DownloadManager extends ChangeNotifier {
       createdAt: DateTime.now().millisecondsSinceEpoch,
       connections: connections,
       dirPath: saveDir?.path,
+      audioUrl: audioUrl,
+      audioBytes: audioBytes ?? 0,
     );
     items.insert(0, item);
     persist();
@@ -579,8 +638,12 @@ class DownloadManager extends ChangeNotifier {
     await Future.delayed(const Duration(milliseconds: 300));
     final part = _partFile(item);
     if (await part.exists()) await part.delete();
+    final audio = _audioPartFile(item);
+    if (await audio.exists()) await audio.delete();
     item.segments = [];
     item.totalBytes = -1;
+    item.videoBytes = -1;
+    item.audioDownloaded = 0;
     item.savePath = null;
     resume(item);
   }
@@ -590,6 +653,8 @@ class DownloadManager extends ChangeNotifier {
     items.remove(item);
     final part = _partFile(item);
     if (await part.exists()) await part.delete();
+    final audio = _audioPartFile(item);
+    if (await audio.exists()) await audio.delete();
     if (deleteFile && item.savePath != null) {
       final f = File(item.savePath!);
       if (await f.exists()) await f.delete();
@@ -601,6 +666,9 @@ class DownloadManager extends ChangeNotifier {
 
   File _partFile(DownloadItem item) =>
       File('${item.dirPath ?? saveDir!.path}/${item.fileName}.ssdm.part');
+
+  File _audioPartFile(DownloadItem item) =>
+      File('${_partFile(item).path}.audio');
 
   Future<String> _uniqueFinalPath(String fileName, [String? dir]) async {
     final base = dir ?? saveDir!.path;
@@ -650,6 +718,12 @@ class DownloadManager extends ChangeNotifier {
       throw HttpException('HTTP ${resp.statusCode}');
     }
     await resp.drain<void>().catchError((_) {});
+    // Main stream size is the video alone; totalBytes (UI/progress) also
+    // counts the paired audio stream when its size is known.
+    item.videoBytes = item.totalBytes;
+    if (item.audioBytes > 0 && item.totalBytes > 0) {
+      item.totalBytes += item.audioBytes;
+    }
     return acceptRanges;
   }
 
@@ -666,12 +740,16 @@ class DownloadManager extends ChangeNotifier {
         if (item.pauseRequested) throw const _Paused();
         _buildSegments(item, acceptRanges);
       }
+      if (item.videoBytes <= 0 && item.totalBytes > 0) {
+        // Resumed item from before videoBytes existed.
+        item.videoBytes = item.totalBytes - item.audioBytes;
+      }
       final part = _partFile(item);
       if (!await part.exists()) await part.create(recursive: true);
-      if (item.totalBytes > 0) {
+      if (item.videoBytes > 0) {
         final raf = await part.open(mode: FileMode.append);
-        if (await raf.length() < item.totalBytes) {
-          await raf.truncate(item.totalBytes);
+        if (await raf.length() < item.videoBytes) {
+          await raf.truncate(item.videoBytes);
         }
         await raf.close();
       }
@@ -682,12 +760,42 @@ class DownloadManager extends ChangeNotifier {
             .map((s) => _runSegment(item, client, s, acceptRanges)),
       );
       if (item.pauseRequested) throw const _Paused();
-      // Verify size when known.
-      if (item.totalBytes > 0 && item.downloadedBytes < item.totalBytes) {
+      // Verify main-stream size when known (segments exclude paired audio).
+      final segmentBytes = item.segments.fold(0, (a, s) => a + s.downloaded);
+      if (item.videoBytes > 0 && segmentBytes < item.videoBytes) {
         throw const HttpException('Download incomplete');
       }
       final finalPath = await _uniqueFinalPath(item.fileName, item.dirPath);
-      await part.rename(finalPath);
+      if (item.audioUrl != null) {
+        await _downloadAudio(item, client);
+        if (item.pauseRequested) throw const _Paused();
+        final audioPart = _audioPartFile(item);
+        var muxed = false;
+        try {
+          muxed =
+              await systemChannel.invokeMethod<bool>('muxMp4', {
+                'video': part.path,
+                'audio': audioPart.path,
+                'output': finalPath,
+              }) ??
+              false;
+        } catch (_) {
+          muxed = false;
+        }
+        if (muxed) {
+          if (await part.exists()) await part.delete();
+          if (await audioPart.exists()) await audioPart.delete();
+        } else {
+          // Never lose the download: keep the video-only file and say so.
+          final out = File(finalPath);
+          if (await out.exists()) await out.delete();
+          await part.rename(finalPath);
+          if (await audioPart.exists()) await audioPart.delete();
+          item.error = 'Audio merge failed; saved video only';
+        }
+      } else {
+        await part.rename(finalPath);
+      }
       item.savePath = finalPath;
       item.status = DlStatus.completed;
       item.speedBps = 0;
@@ -713,16 +821,18 @@ class DownloadManager extends ChangeNotifier {
   }
 
   void _buildSegments(DownloadItem item, bool acceptRanges) {
-    if (item.totalBytes <= 0 || !acceptRanges) {
-      item.segments = [Segment(0, max(0, item.totalBytes - 1))];
+    // Segments cover the main (video) stream only, never the paired audio.
+    final size = item.videoBytes;
+    if (size <= 0 || !acceptRanges) {
+      item.segments = [Segment(0, max(0, size - 1))];
       return;
     }
     final n = item.connections.clamp(1, 16);
-    final chunk = (item.totalBytes / n).ceil();
+    final chunk = (size / n).ceil();
     item.segments = [
       for (var i = 0; i < n; i++)
-        if (i * chunk < item.totalBytes)
-          Segment(i * chunk, min(item.totalBytes - 1, (i + 1) * chunk - 1)),
+        if (i * chunk < size)
+          Segment(i * chunk, min(size - 1, (i + 1) * chunk - 1)),
     ];
   }
 
@@ -734,7 +844,7 @@ class DownloadManager extends ChangeNotifier {
   ) async {
     if (seg.done) return;
     final req = await client.getUrl(Uri.parse(item.url));
-    final useRange = acceptRanges && item.totalBytes > 0;
+    final useRange = acceptRanges && item.videoBytes > 0;
     if (useRange) {
       req.headers.set(
         HttpHeaders.rangeHeader,
@@ -761,15 +871,73 @@ class DownloadManager extends ChangeNotifier {
         if (item.pauseRequested) throw const _Paused();
         await raf.writeFrom(chunk);
         seg.downloaded += chunk.length;
-        if (item.totalBytes <= 0) {
+        if (item.videoBytes <= 0) {
           // Unknown size: grow segment end as data arrives.
           seg.end = seg.start + seg.downloaded - 1;
-          item.totalBytes = seg.downloaded;
+          item.videoBytes = seg.downloaded;
+          item.totalBytes = item.videoBytes + item.audioBytes;
         }
         persist();
       }
     } finally {
       await raf.close();
+    }
+  }
+
+  /// Download the paired audio stream to '<part>.audio' (single stream,
+  /// resumable via Range when the server allows it).
+  Future<void> _downloadAudio(DownloadItem item, HttpClient client) async {
+    final audioPart = _audioPartFile(item);
+    var existing = 0;
+    if (await audioPart.exists()) existing = await audioPart.length();
+    if (item.audioBytes > 0 && existing == item.audioBytes) {
+      item.audioDownloaded = existing;
+      return; // already complete (e.g. paused during mux)
+    }
+    if (item.audioBytes > 0 && existing > item.audioBytes) {
+      await audioPart.delete();
+      existing = 0;
+    }
+    item.audioDownloaded = existing;
+    final req = await client.getUrl(Uri.parse(item.audioUrl!));
+    if (existing > 0) {
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$existing-');
+    }
+    final resp = await req.close();
+    if (resp.statusCode != 200 && resp.statusCode != 206) {
+      await resp.drain<void>().catchError((_) {});
+      throw HttpException('Audio download failed (HTTP ${resp.statusCode})');
+    }
+    var append = existing > 0 && resp.statusCode == 206;
+    if (existing > 0 && resp.statusCode == 200) {
+      // Range ignored: start the audio file over.
+      append = false;
+      item.audioDownloaded = 0;
+    }
+    if (item.audioBytes <= 0 && resp.contentLength > 0) {
+      item.audioBytes = item.audioDownloaded + resp.contentLength;
+      if (item.videoBytes > 0) {
+        item.totalBytes = item.videoBytes + item.audioBytes;
+      }
+    }
+    final sink = audioPart.openWrite(
+      mode: append ? FileMode.append : FileMode.write,
+    );
+    try {
+      await for (final chunk in resp) {
+        if (item.pauseRequested) throw const _Paused();
+        await limiter.acquire(chunk.length);
+        if (item.pauseRequested) throw const _Paused();
+        sink.add(chunk);
+        item.audioDownloaded += chunk.length;
+        persist();
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+    if (item.audioBytes > 0 && item.audioDownloaded < item.audioBytes) {
+      throw const HttpException('Audio download incomplete');
     }
   }
 
@@ -1497,7 +1665,12 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       if (chosen == null || !mounted) return;
       if (!await _confirmDuplicate(chosen.url)) return;
       final base = sanitizeFileName(info.title);
-      manager.add(chosen.url, fileName: '$base.${chosen.container}');
+      manager.add(
+        chosen.url,
+        fileName: '$base.${chosen.container}',
+        audioUrl: chosen.audioUrl,
+        audioBytes: chosen.audioSizeBytes,
+      );
       if (mounted) Navigator.pop(context);
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
@@ -1875,6 +2048,8 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
     manager.add(
       chosen.url,
       fileName: '${sanitizeFileName(info.title)}.${chosen.container}',
+      audioUrl: chosen.audioUrl,
+      audioBytes: chosen.audioSizeBytes,
     );
   }
 }

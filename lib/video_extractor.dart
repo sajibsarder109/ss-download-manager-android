@@ -23,6 +23,12 @@ class VideoFormat {
   final String container; // mp4, webm, m4a...
   final bool audioOnly;
   final bool hasAudio;
+
+  /// For adaptive video-only formats paired with a separate audio stream:
+  /// the audio URL to download and mux into the final MP4. Null when the
+  /// format already contains audio (or is audio-only itself).
+  final String? audioUrl;
+  final int? audioSizeBytes;
   const VideoFormat({
     required this.label,
     required this.url,
@@ -33,6 +39,8 @@ class VideoFormat {
     required this.container,
     this.audioOnly = false,
     this.hasAudio = true,
+    this.audioUrl,
+    this.audioSizeBytes,
   });
 }
 
@@ -132,7 +140,11 @@ VideoInfo parseYouTubePlayerResponse(Map<String, dynamic> json) {
       'The video may be private, age-restricted, live, or protected.',
     );
   }
-  final formats = <VideoFormat>[];
+  // Collect raw formats first; pairing/dedup happens below. YouTube's
+  // ANDROID client now returns NO progressive (video+audio) formats, only
+  // adaptive video-only + audio-only streams, so video-only MP4 formats are
+  // paired with the best audio stream and muxed after download.
+  final rawFormats = <({VideoFormat format, String mime, bool progressive})>[];
   void addAll(dynamic list, {required bool progressive}) {
     if (list is! List) return;
     for (final raw in list) {
@@ -147,7 +159,7 @@ VideoInfo parseYouTubePlayerResponse(Map<String, dynamic> json) {
       final size = int.tryParse('${raw['contentLength'] ?? ''}');
       final qualityLabel = raw['qualityLabel'] as String?;
       var container = 'mp4';
-      if (mime.contains('webm')) container = isAudio ? 'webm' : 'webm';
+      if (mime.contains('webm')) container = 'webm';
       if (mime.contains('mp4') && isAudio) container = 'm4a';
       final String label;
       if (isAudio) {
@@ -158,12 +170,13 @@ VideoInfo parseYouTubePlayerResponse(Map<String, dynamic> json) {
       } else {
         final q = qualityLabel ?? (height != null ? '${height}p' : 'Video');
         final f = (fps != null && fps > 30) ? '$fps' : '';
-        // Progressive formats contain audio; adaptive video-only do not.
+        // Progressive formats contain audio; adaptive video-only do not
+        // (paired formats get a "with audio" label further below).
         final audioNote = progressive ? '' : ' • no audio';
         label = '$q$f • ${container.toUpperCase()}$audioNote';
       }
-      formats.add(
-        VideoFormat(
+      rawFormats.add((
+        format: VideoFormat(
           label: label,
           url: url,
           height: height,
@@ -174,25 +187,108 @@ VideoInfo parseYouTubePlayerResponse(Map<String, dynamic> json) {
           audioOnly: isAudio,
           hasAudio: progressive || isAudio,
         ),
-      );
+        mime: mime,
+        progressive: progressive,
+      ));
     }
   }
 
   addAll(streaming['formats'], progressive: true);
   addAll(streaming['adaptiveFormats'], progressive: false);
 
-  if (formats.isEmpty) {
+  if (rawFormats.isEmpty) {
     throw VideoExtractException(
       'No direct download formats were returned for this video. '
       'It may require sign-in or be protected.',
     );
   }
+
+  // Best audio-only MP4/M4A stream (AAC muxes cleanly into MP4).
+  VideoFormat? bestAudio;
+  for (final r in rawFormats) {
+    final f = r.format;
+    if (!f.audioOnly || f.container != 'm4a') continue;
+    if (bestAudio == null || (f.bitrate ?? 0) > (bestAudio.bitrate ?? 0)) {
+      bestAudio = f;
+    }
+  }
+
+  // Heights available as MP4 video, so duplicate WEBM entries can be hidden.
+  final mp4Heights = <int>{
+    for (final r in rawFormats)
+      if (!r.format.audioOnly &&
+          r.format.container == 'mp4' &&
+          r.format.height != null)
+        r.format.height!,
+  };
+
+  final formats = <VideoFormat>[];
+  // Keep one entry per label; prefer AVC (avc1) MP4 over AV1/VP9-in-MP4
+  // because Android MediaMuxer reliably muxes AVC+AAC, then higher bitrate.
+  final byLabel = <String, ({VideoFormat format, String mime})>{};
+  void offer(VideoFormat f, String mime) {
+    final key = f.audioOnly ? 'audio:${f.container}' : f.label;
+    final existing = byLabel[key];
+    if (existing == null) {
+      byLabel[key] = (format: f, mime: mime);
+      return;
+    }
+    final newIsAvc = mime.contains('avc1');
+    final oldIsAvc = existing.mime.contains('avc1');
+    if ((newIsAvc && !oldIsAvc) ||
+        (newIsAvc == oldIsAvc &&
+            (f.bitrate ?? 0) > (existing.format.bitrate ?? 0))) {
+      byLabel[key] = (format: f, mime: mime);
+    }
+  }
+
+  for (final r in rawFormats) {
+    final f = r.format;
+    if (f.audioOnly) {
+      // Offer only the best audio stream per container.
+      offer(f, r.mime);
+      continue;
+    }
+    if (f.container == 'webm' &&
+        f.height != null &&
+        mp4Heights.contains(f.height)) {
+      continue; // MP4 at same height exists; avoid duplicate/confusion
+    }
+    if (!r.progressive && f.container == 'mp4' && bestAudio != null) {
+      // Pair video-only MP4 with best audio; engine downloads both and
+      // muxes them into one MP4 with sound.
+      final q = f.label.split(' •').first;
+      offer(
+        VideoFormat(
+          label: '$q • MP4 • with audio',
+          url: f.url,
+          height: f.height,
+          fps: f.fps,
+          bitrate: f.bitrate,
+          sizeBytes: (f.sizeBytes != null && bestAudio.sizeBytes != null)
+              ? f.sizeBytes! + bestAudio.sizeBytes!
+              : f.sizeBytes,
+          container: f.container,
+          hasAudio: true,
+          audioUrl: bestAudio.url,
+          audioSizeBytes: bestAudio.sizeBytes,
+        ),
+        r.mime,
+      );
+    } else {
+      offer(f, r.mime);
+    }
+  }
+  formats.addAll(byLabel.values.map((e) => e.format));
+
   // Sort: video with audio first (by height desc), then video-only, then audio.
   formats.sort((a, b) {
     int rank(VideoFormat f) => f.audioOnly ? 2 : (f.hasAudio ? 0 : 1);
     final r = rank(a).compareTo(rank(b));
     if (r != 0) return r;
-    return (b.height ?? 0).compareTo(a.height ?? 0);
+    final h = (b.height ?? 0).compareTo(a.height ?? 0);
+    if (h != 0) return h;
+    return (b.bitrate ?? 0).compareTo(a.bitrate ?? 0);
   });
   return VideoInfo(
     title: (title == null || title.isEmpty) ? 'YouTube video' : title,
@@ -417,6 +513,10 @@ Future<String> _fetchHtml(String url) async {
   try {
     final req = await client.getUrl(Uri.parse(url));
     req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+    req.headers.set(
+      HttpHeaders.acceptHeader,
+      'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    );
     final resp = await req.close();
     if (resp.statusCode >= 400) {
       throw VideoExtractException(
@@ -433,20 +533,44 @@ Future<String> _fetchHtml(String url) async {
   }
 }
 
-Future<VideoInfo> fetchFacebook(String url) async {
-  final html = await _fetchHtml(url);
-  var formats = parseFacebookHtml(html);
-  if (formats.isEmpty) formats = parseGenericHtml(html);
-  if (formats.isEmpty) {
-    throw VideoExtractException(
-      'No downloadable video found. The video may be private, '
-      'login-only, or Facebook changed its page layout.',
-    );
+/// URL variants tried for a Facebook link: original, then the mobile and
+/// basic hosts (sometimes less aggressively blocked than www).
+List<String> facebookUrlVariants(String url) {
+  final variants = <String>[url];
+  final uri = Uri.tryParse(url);
+  if (uri != null && uri.host.toLowerCase().endsWith('facebook.com')) {
+    for (final host in ['m.facebook.com', 'mbasic.facebook.com']) {
+      final variant = uri.replace(host: host).toString();
+      if (!variants.contains(variant)) variants.add(variant);
+    }
   }
-  return VideoInfo(
-    title: _pageTitle(html, 'Facebook video'),
-    source: 'Facebook',
-    formats: formats,
+  return variants;
+}
+
+Future<VideoInfo> fetchFacebook(String url) async {
+  // Facebook blocks unauthenticated scraping (share links return HTTP 400),
+  // so try each host variant, then guide the user to the logged-in browser.
+  for (final variant in facebookUrlVariants(url)) {
+    try {
+      final html = await _fetchHtml(variant);
+      var formats = parseFacebookHtml(html);
+      if (formats.isEmpty) formats = parseGenericHtml(html);
+      if (formats.isNotEmpty) {
+        return VideoInfo(
+          title: _pageTitle(html, 'Facebook video'),
+          source: 'Facebook',
+          formats: formats,
+        );
+      }
+    } catch (_) {
+      // Try the next variant.
+    }
+  }
+  throw VideoExtractException(
+    'Facebook blocked direct fetching (login required). Open the Browser '
+    'tab, log in to Facebook, play the video and tap the download button. / '
+    'Facebook সরাসরি আনতে দিচ্ছে না (লগইন লাগবে)। Browser ট্যাবে '
+    'Facebook-এ লগইন করে ভিডিও চালিয়ে download বাটনে চাপ দিন।',
   );
 }
 
