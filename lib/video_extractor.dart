@@ -122,6 +122,15 @@ bool isFacebookUrl(String input) {
 bool isVideoPageUrl(String input) =>
     isYouTubeUrl(input) || isFacebookUrl(input);
 
+/// Hosts that reject parallel Range requests with HTTP 403 (verified live for
+/// googlevideo.com: parallel segment ranges → first 206, rest 403, while
+/// sequential range chunks work fine). Downloads from these hosts must use a
+/// single segment fetched in sequential Range chunks.
+bool needsSequentialChunks(String url) {
+  final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  return host.contains('googlevideo.com') || host.contains('fbcdn');
+}
+
 // ---------------------------------------------------------------------------
 // YouTube (InnerTube)
 // ---------------------------------------------------------------------------

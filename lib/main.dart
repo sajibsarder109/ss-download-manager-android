@@ -684,9 +684,14 @@ class DownloadManager extends ChangeNotifier {
   }
 
   HttpClient _newClient(DownloadItem item) {
+    final host = Uri.tryParse(item.url)?.host.toLowerCase() ?? '';
     final c = HttpClient()
       ..connectionTimeout = const Duration(seconds: 30)
-      ..userAgent = 'SSDM/1.0 (Android)';
+      // googlevideo URLs are issued for the YouTube Android client; matching
+      // its user agent avoids 403s on the media requests.
+      ..userAgent = host.contains('googlevideo.com')
+          ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
+          : 'SSDM/1.0 (Android)';
     item.activeClient = c;
     return c;
   }
@@ -743,6 +748,17 @@ class DownloadManager extends ChangeNotifier {
       if (item.videoBytes <= 0 && item.totalBytes > 0) {
         // Resumed item from before videoBytes existed.
         item.videoBytes = item.totalBytes - item.audioBytes;
+      }
+      if (needsSequentialChunks(item.url) &&
+          item.segments.length > 1 &&
+          item.videoBytes > 0) {
+        // Item created by an older version with parallel segments: those
+        // hosts 403 parallel ranges, so collapse to one segment keeping the
+        // contiguous prefix already downloaded; the rest re-downloads
+        // sequentially.
+        final first = item.segments.first;
+        final prefix = first.start == 0 ? first.downloaded : 0;
+        item.segments = [Segment(0, item.videoBytes - 1, prefix)];
       }
       final part = _partFile(item);
       if (!await part.exists()) await part.create(recursive: true);
@@ -823,7 +839,9 @@ class DownloadManager extends ChangeNotifier {
   void _buildSegments(DownloadItem item, bool acceptRanges) {
     // Segments cover the main (video) stream only, never the paired audio.
     final size = item.videoBytes;
-    if (size <= 0 || !acceptRanges) {
+    if (size <= 0 || !acceptRanges || needsSequentialChunks(item.url)) {
+      // googlevideo/fbcdn reject parallel ranges (HTTP 403): single segment,
+      // fetched in sequential chunks by _runSegment.
       item.segments = [Segment(0, max(0, size - 1))];
       return;
     }
@@ -836,6 +854,10 @@ class DownloadManager extends ChangeNotifier {
     ];
   }
 
+  /// Sequential Range chunk size for hosts that 403 parallel/open-ended
+  /// ranges (googlevideo, fbcdn).
+  static const _chunkBytes = 8388608; // 8 MB
+
   Future<void> _runSegment(
     DownloadItem item,
     HttpClient client,
@@ -843,6 +865,12 @@ class DownloadManager extends ChangeNotifier {
     bool acceptRanges,
   ) async {
     if (seg.done) return;
+    if (needsSequentialChunks(item.url) &&
+        acceptRanges &&
+        item.videoBytes > 0) {
+      await _runSegmentSequential(item, client, seg);
+      return;
+    }
     final req = await client.getUrl(Uri.parse(item.url));
     final useRange = acceptRanges && item.videoBytes > 0;
     if (useRange) {
@@ -884,6 +912,45 @@ class DownloadManager extends ChangeNotifier {
     }
   }
 
+  /// Download one segment in sequential 8 MB Range chunks. Used for
+  /// googlevideo/fbcdn, which return HTTP 403 for parallel ranges.
+  /// Resumes from seg.downloaded (may be >0 from a previous session).
+  Future<void> _runSegmentSequential(
+    DownloadItem item,
+    HttpClient client,
+    Segment seg,
+  ) async {
+    final raf = await _partFile(item).open(mode: FileMode.append);
+    try {
+      while (true) {
+        if (item.pauseRequested) throw const _Paused();
+        final pos = seg.start + seg.downloaded;
+        if (pos > seg.end) break;
+        final chunkEnd = min(seg.end, pos + _chunkBytes - 1);
+        final req = await client.getUrl(Uri.parse(item.url));
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
+        final resp = await req.close();
+        if (resp.statusCode != 206 &&
+            !(resp.statusCode == 200 && pos == 0)) {
+          await resp.drain<void>().catchError((_) {});
+          throw HttpException('HTTP ${resp.statusCode}');
+        }
+        await raf.setPosition(pos);
+        await for (final chunk in resp) {
+          if (item.pauseRequested) throw const _Paused();
+          await limiter.acquire(chunk.length);
+          if (item.pauseRequested) throw const _Paused();
+          await raf.writeFrom(chunk);
+          seg.downloaded += chunk.length;
+          persist();
+        }
+        if (resp.statusCode == 200) break; // whole file streamed at once
+      }
+    } finally {
+      await raf.close();
+    }
+  }
+
   /// Download the paired audio stream to '<part>.audio' (single stream,
   /// resumable via Range when the server allows it).
   Future<void> _downloadAudio(DownloadItem item, HttpClient client) async {
@@ -899,6 +966,44 @@ class DownloadManager extends ChangeNotifier {
       existing = 0;
     }
     item.audioDownloaded = existing;
+    if (needsSequentialChunks(item.audioUrl!) && item.audioBytes > 0) {
+      // googlevideo/fbcdn 403 open-ended ranges: fetch sequential 8 MB
+      // chunks, resuming from the bytes already on disk.
+      final raf = await audioPart.open(mode: FileMode.append);
+      try {
+        while (item.audioDownloaded < item.audioBytes) {
+          if (item.pauseRequested) throw const _Paused();
+          final pos = item.audioDownloaded;
+          final chunkEnd = min(item.audioBytes - 1, pos + _chunkBytes - 1);
+          final req = await client.getUrl(Uri.parse(item.audioUrl!));
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
+          final resp = await req.close();
+          if (resp.statusCode != 206 &&
+              !(resp.statusCode == 200 && pos == 0)) {
+            await resp.drain<void>().catchError((_) {});
+            throw HttpException(
+              'Audio download failed (HTTP ${resp.statusCode})',
+            );
+          }
+          await raf.setPosition(pos);
+          await for (final chunk in resp) {
+            if (item.pauseRequested) throw const _Paused();
+            await limiter.acquire(chunk.length);
+            if (item.pauseRequested) throw const _Paused();
+            await raf.writeFrom(chunk);
+            item.audioDownloaded += chunk.length;
+            persist();
+          }
+          if (resp.statusCode == 200) break;
+        }
+      } finally {
+        await raf.close();
+      }
+      if (item.audioDownloaded < item.audioBytes) {
+        throw const HttpException('Audio download incomplete');
+      }
+      return;
+    }
     final req = await client.getUrl(Uri.parse(item.audioUrl!));
     if (existing > 0) {
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=$existing-');
