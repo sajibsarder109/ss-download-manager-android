@@ -195,6 +195,25 @@ void main() {
         'https://fb.watch/abc/',
       ]);
     });
+    test('needsSequentialChunks detects googlevideo/fbcdn only', () {
+      expect(
+        needsSequentialChunks(
+          'https://rr3---sn-abc.googlevideo.com/videoplayback?id=x',
+        ),
+        isTrue,
+      );
+      expect(
+        needsSequentialChunks(
+          'https://video.xx.fbcdn.net/v/t42.1790-2/abc.mp4',
+        ),
+        isTrue,
+      );
+      expect(
+        needsSequentialChunks('https://example.com/file.zip'),
+        isFalse,
+      );
+      expect(needsSequentialChunks('not a url'), isFalse);
+    });
     test('parseGenericHtml finds mp4/m3u8', () {
       const html =
           '<video src="https://cdn.example/a.mp4"></video>'
