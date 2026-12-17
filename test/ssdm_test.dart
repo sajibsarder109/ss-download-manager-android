@@ -214,6 +214,25 @@ void main() {
       );
       expect(needsSequentialChunks('not a url'), isFalse);
     });
+    test('chunkUrlFor uses query range for googlevideo only', () {
+      expect(
+        chunkUrlFor(
+          'https://rr3---sn-abc.googlevideo.com/videoplayback?id=x&itag=137',
+          8388608,
+          16777215,
+        ),
+        'https://rr3---sn-abc.googlevideo.com/videoplayback?id=x&itag=137'
+        '&range=8388608-16777215',
+      );
+      expect(
+        chunkUrlFor('https://rr1.googlevideo.com/videoplayback', 0, 99),
+        'https://rr1.googlevideo.com/videoplayback?range=0-99',
+      );
+      const fb = 'https://video.xx.fbcdn.net/v/abc.mp4?oh=1';
+      expect(chunkUrlFor(fb, 0, 99), fb);
+      const other = 'https://example.com/file.zip';
+      expect(chunkUrlFor(other, 0, 99), other);
+    });
     test('parseGenericHtml finds mp4/m3u8', () {
       const html =
           '<video src="https://cdn.example/a.mp4"></video>'
