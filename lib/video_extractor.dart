@@ -201,56 +201,114 @@ VideoInfo parseYouTubePlayerResponse(Map<String, dynamic> json) {
   );
 }
 
+/// InnerTube clients tried in order. YouTube periodically rejects old client
+/// versions with HTTP 400, so several current clients are kept as fallbacks.
+const _youTubeClients = <Map<String, Object>>[
+  {
+    'name': '3',
+    'userAgent':
+        'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
+    'client': {
+      'clientName': 'ANDROID',
+      'clientVersion': '20.10.38',
+      'androidSdkVersion': 35,
+      'osName': 'Android',
+      'osVersion': '15',
+      'platform': 'MOBILE',
+      'hl': 'en',
+      'gl': 'US',
+    },
+  },
+  {
+    'name': '5',
+    'userAgent':
+        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 '
+        'like Mac OS X;)',
+    'client': {
+      'clientName': 'IOS',
+      'clientVersion': '20.10.4',
+      'deviceModel': 'iPhone16,2',
+      'osName': 'iOS',
+      'osVersion': '18.3.2.22D82',
+      'platform': 'MOBILE',
+      'hl': 'en',
+      'gl': 'US',
+    },
+  },
+  {
+    'name': '28',
+    'userAgent':
+        'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; '
+        'Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    'client': {
+      'clientName': 'ANDROID_VR',
+      'clientVersion': '1.65.10',
+      'androidSdkVersion': 32,
+      'deviceMake': 'Oculus',
+      'deviceModel': 'Quest 3',
+      'osName': 'Android',
+      'osVersion': '12L',
+      'platform': 'MOBILE',
+      'hl': 'en',
+      'gl': 'US',
+    },
+  },
+];
+
 Future<VideoInfo> fetchYouTube(String url) async {
   final id = extractYouTubeId(url);
-  if (id == null)
+  if (id == null) {
     throw VideoExtractException('Not a valid YouTube video link.');
-  final client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 20)
-    ..userAgent =
-        'com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip';
-  try {
-    final req = await client.postUrl(
-      Uri.parse('https://www.youtube.com/youtubei/v1/player?prettyPrint=false'),
-    );
-    req.headers.contentType = ContentType.json;
-    req.headers.set('X-YouTube-Client-Name', '3');
-    req.headers.set('X-YouTube-Client-Version', '19.09.37');
-    req.write(
-      jsonEncode({
-        'videoId': id,
-        'context': {
-          'client': {
-            'clientName': 'ANDROID',
-            'clientVersion': '19.09.37',
-            'androidSdkVersion': 30,
-            'hl': 'en',
-            'gl': 'US',
-          },
-        },
-        'playbackContext': {
-          'contentPlaybackContext': {'html5Preference': 'HTML5_PREF_WANTS'},
-        },
-        'racyCheckOk': true,
-        'contentCheckOk': true,
-      }),
-    );
-    final resp = await req.close();
-    final body = await resp.transform(utf8.decoder).join();
-    if (resp.statusCode != 200) {
-      throw VideoExtractException(
-        'YouTube request failed (HTTP ${resp.statusCode}).',
-      );
-    }
-    final json = jsonDecode(body) as Map<String, dynamic>;
-    return parseYouTubePlayerResponse(json);
-  } on VideoExtractException {
-    rethrow;
-  } catch (e) {
-    throw VideoExtractException('Could not fetch YouTube video info: $e');
-  } finally {
-    client.close(force: true);
   }
+  Object? lastError;
+  for (final spec in _youTubeClients) {
+    final clientContext = spec['client']! as Map<String, Object>;
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20)
+      ..userAgent = spec['userAgent']! as String;
+    try {
+      final req = await client.postUrl(
+        Uri.parse(
+          'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+        ),
+      );
+      req.headers.contentType = ContentType.json;
+      req.headers.set('X-YouTube-Client-Name', spec['name']! as String);
+      req.headers.set(
+        'X-YouTube-Client-Version',
+        clientContext['clientVersion']! as String,
+      );
+      req.write(
+        jsonEncode({
+          'videoId': id,
+          'context': {'client': clientContext},
+          'playbackContext': {
+            'contentPlaybackContext': {'html5Preference': 'HTML5_PREF_WANTS'},
+          },
+          'racyCheckOk': true,
+          'contentCheckOk': true,
+        }),
+      );
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode != 200) {
+        lastError = 'HTTP ${resp.statusCode}';
+        continue; // try the next client
+      }
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      return parseYouTubePlayerResponse(json);
+    } on VideoExtractException {
+      rethrow; // playability/protected errors are final, not client issues
+    } catch (e) {
+      lastError = e;
+    } finally {
+      client.close(force: true);
+    }
+  }
+  throw VideoExtractException(
+    'YouTube request failed ($lastError). '
+    'Please check your connection and try again.',
+  );
 }
 
 // ---------------------------------------------------------------------------

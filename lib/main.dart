@@ -1415,6 +1415,12 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
 
   Future<void> _addDirect() async {
     final url = _trimmed;
+    // Video page links (YouTube/Facebook) must go through the quality
+    // picker; downloading the page itself would save an HTML file.
+    if (isVideoPageUrl(url)) {
+      await _fetchVideo();
+      return;
+    }
     if (url.toLowerCase().startsWith('magnet:') ||
         url.toLowerCase().contains('.torrent')) {
       await showTorrentDialog(context, url);
