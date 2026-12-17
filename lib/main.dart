@@ -1,0 +1,2193 @@
+/// SS Download Manager (SSDM) for Android.
+/// Free, original-code, IDM-style download manager.
+/// Multi-connection segmented downloads, pause/resume, queue, batch download,
+/// categories, speed limiter, share-intent capture, and YouTube/Facebook
+/// video-link fetching with quality selection.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+import 'video_extractor.dart';
+
+// ---------------------------------------------------------------------------
+// Helpers (pure, testable)
+// ---------------------------------------------------------------------------
+
+String formatBytes(num bytes) {
+  if (bytes < 0) return '?';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var v = bytes.toDouble();
+  var i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${units[i]}';
+}
+
+String formatSpeed(num bps) => '${formatBytes(bps)}/s';
+
+String formatEta(int remainingBytes, double bps) {
+  if (bps <= 0 || remainingBytes <= 0) return '--:--';
+  final secs = (remainingBytes / bps).ceil();
+  final h = secs ~/ 3600;
+  final m = (secs % 3600) ~/ 60;
+  final s = secs % 60;
+  if (h > 0) return '${h}h ${m}m';
+  return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+}
+
+const Map<String, List<String>> kCategoryExts = {
+  'Video': ['mp4', 'mkv', 'webm', 'avi', 'mov', 'm4v', '3gp', 'ts', 'm3u8'],
+  'Music': ['mp3', 'm4a', 'aac', 'ogg', 'flac', 'wav', 'opus'],
+  'Images': ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg'],
+  'Documents': ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt'],
+  'Archives': ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'],
+  'Apps': ['apk', 'aab', 'exe', 'msi', 'dmg'],
+};
+
+String categoryForFile(String fileName) {
+  final ext = fileName.contains('.')
+      ? fileName.split('.').last.toLowerCase()
+      : '';
+  for (final e in kCategoryExts.entries) {
+    if (e.value.contains(ext)) return e.key;
+  }
+  return 'Other';
+}
+
+/// Expand batch pattern like file[01-10].zip into URLs.
+List<String> expandBatchPattern(String pattern) {
+  final re = RegExp(r'\[(\d+)-(\d+)\]');
+  final m = re.firstMatch(pattern);
+  if (m == null) return [pattern];
+  final startS = m.group(1)!;
+  final endS = m.group(2)!;
+  final start = int.parse(startS);
+  final end = int.parse(endS);
+  if (end < start || end - start > 999) return [pattern];
+  final width = max(startS.length, endS.length);
+  return [
+    for (var i = start; i <= end; i++)
+      pattern.replaceRange(m.start, m.end, i.toString().padLeft(width, '0')),
+  ];
+}
+
+bool isBatchPattern(String s) => RegExp(r'\[\d+-\d+\]').hasMatch(s);
+
+String sanitizeFileName(String name) {
+  var out = name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+  if (out.isEmpty) out = 'download';
+  if (out.length > 180) out = out.substring(0, 180);
+  return out;
+}
+
+String fileNameFromUrl(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri != null && uri.pathSegments.isNotEmpty) {
+    final last = Uri.decodeComponent(uri.pathSegments.last);
+    if (last.isNotEmpty && last.contains('.')) return sanitizeFileName(last);
+    if (last.isNotEmpty) return sanitizeFileName(last);
+  }
+  return 'download.bin';
+}
+
+String? firstUrlInText(String text) {
+  final m = RegExp(r'https?://[^\s]+').firstMatch(text);
+  return m?.group(0);
+}
+
+// ---------------------------------------------------------------------------
+// Strings (English / বাংলা)
+// ---------------------------------------------------------------------------
+
+const Map<String, Map<String, String>> kStrings = {
+  'en': {
+    'appTitle': 'SS Download Manager',
+    'addDownload': 'Add download',
+    'url': 'Download URL',
+    'paste': 'Paste',
+    'fileNameOptional': 'File name (optional)',
+    'cancel': 'Cancel',
+    'download': 'Download',
+    'fetchVideo': 'Fetch video',
+    'fetching': 'Fetching video info…',
+    'chooseQuality': 'Choose quality',
+    'videoDetected': 'Video link detected — fetch formats to pick quality.',
+    'batchHint': 'Batch pattern supported, e.g. file[01-10].zip',
+    'invalidUrl': 'Please enter a valid http(s) URL.',
+    'duplicateTitle': 'Already in list',
+    'duplicateBody': 'This URL is already in your download list. Add again?',
+    'addAnyway': 'Add anyway',
+    'all': 'All',
+    'search': 'Search downloads',
+    'empty': 'No downloads yet. Tap + to add one.',
+    'settings': 'Settings',
+    'connections': 'Connections per download',
+    'concurrent': 'Max concurrent downloads',
+    'speedLimit': 'Speed limit (KB/s, 0 = unlimited)',
+    'theme': 'Theme',
+    'language': 'Language',
+    'system': 'System',
+    'light': 'Light',
+    'dark': 'Dark',
+    'saveFolder': 'Save folder',
+    'pause': 'Pause',
+    'resume': 'Resume',
+    'restart': 'Restart',
+    'delete': 'Delete',
+    'deleteFileToo': 'Also delete downloaded file',
+    'copyUrl': 'Copy URL',
+    'openFile': 'Open file',
+    'properties': 'Properties',
+    'close': 'Close',
+    'queued': 'Queued',
+    'downloading': 'Downloading',
+    'paused': 'Paused',
+    'completed': 'Completed',
+    'failed': 'Failed',
+    'totalDownloaded': 'Total downloaded',
+    'activeSpeed': 'Speed',
+    'clipboardFound': 'Link found in clipboard',
+    'addIt': 'Add',
+    'sha256': 'SHA-256',
+    'compute': 'Compute',
+    'size': 'Size',
+    'path': 'Path',
+    'status': 'Status',
+    'linkDetected': 'Link detected — Download?',
+    'downloads': 'Downloads',
+    'browser': 'Browser',
+    'pauseAll': 'Pause all',
+    'resumeAll': 'Resume all',
+    'wifiOnly': 'Wi-Fi only downloads',
+    'folderName': 'Download folder name',
+    'torrentTitle': 'Torrent / magnet link',
+    'torrentBody': 'SSDM does not have a built-in torrent engine yet (planned). Open this link in an installed torrent app?',
+    'openTorrentApp': 'Open torrent app',
+    'downloadTorrentFile': 'Download .torrent file',
+    'detectedMedia': 'Detected media',
+    'noTorrentApp':
+        'No torrent app found. Install one (e.g. LibreTorrent) and try again.',
+    'completedSnack': 'Download completed',
+    'wifiBlocked': 'Waiting for Wi-Fi (Wi-Fi only is on)',
+    'freeNote': 'Completely free. No serial, no trial, no popups.',
+  },
+  'bn': {
+    'appTitle': 'SS Download Manager',
+    'addDownload': 'ডাউনলোড যোগ করুন',
+    'url': 'ডাউনলোড URL',
+    'paste': 'পেস্ট',
+    'fileNameOptional': 'ফাইলের নাম (ঐচ্ছিক)',
+    'cancel': 'বাতিল',
+    'download': 'ডাউনলোড',
+    'fetchVideo': 'ভিডিও খুঁজুন',
+    'fetching': 'ভিডিওর তথ্য আনা হচ্ছে…',
+    'chooseQuality': 'কোয়ালিটি বেছে নিন',
+    'videoDetected':
+        'ভিডিও লিংক পাওয়া গেছে — কোয়ালিটি বেছে নিতে ফরম্যাট আনুন।',
+    'batchHint': 'ব্যাচ প্যাটার্ন চলবে, যেমন file[01-10].zip',
+    'invalidUrl': 'সঠিক http(s) URL দিন।',
+    'duplicateTitle': 'ইতিমধ্যে তালিকায় আছে',
+    'duplicateBody': 'এই URL ইতিমধ্যে আপনার তালিকায় আছে। আবার যোগ করবেন?',
+    'addAnyway': 'তবুও যোগ করুন',
+    'all': 'সব',
+    'search': 'ডাউনলোড খুঁজুন',
+    'empty': 'এখনো কোনো ডাউনলোড নেই। + চাপ দিয়ে যোগ করুন।',
+    'settings': 'সেটিংস',
+    'connections': 'প্রতি ডাউনলোডে কানেকশন',
+    'concurrent': 'সর্বোচ্চ একসাথে ডাউনলোড',
+    'speedLimit': 'স্পিড লিমিট (KB/s, 0 = আনলিমিটেড)',
+    'theme': 'থিম',
+    'language': 'ভাষা',
+    'system': 'সিস্টেম',
+    'light': 'লাইট',
+    'dark': 'ডার্ক',
+    'saveFolder': 'সেভ ফোল্ডার',
+    'pause': 'থামান',
+    'resume': 'আবার শুরু',
+    'restart': 'নতুন করে শুরু',
+    'delete': 'মুছে ফেলুন',
+    'deleteFileToo': 'ডাউনলোড করা ফাইলও মুছুন',
+    'copyUrl': 'URL কপি',
+    'openFile': 'ফাইল খুলুন',
+    'properties': 'বিবরণ',
+    'close': 'বন্ধ করুন',
+    'queued': 'অপেক্ষায়',
+    'downloading': 'ডাউনলোড হচ্ছে',
+    'paused': 'থামানো',
+    'completed': 'সম্পূর্ণ',
+    'failed': 'ব্যর্থ',
+    'totalDownloaded': 'মোট ডাউনলোড',
+    'activeSpeed': 'স্পিড',
+    'clipboardFound': 'ক্লিপবোর্ডে লিংক পাওয়া গেছে',
+    'addIt': 'যোগ করুন',
+    'sha256': 'SHA-256',
+    'compute': 'হিসাব করুন',
+    'size': 'আকার',
+    'path': 'পথ',
+    'status': 'অবস্থা',
+    'linkDetected': 'লিংক পাওয়া গেছে — ডাউনলোড করবেন?',
+    'downloads': 'ডাউনলোড',
+    'browser': 'ব্রাউজার',
+    'pauseAll': 'সব থামান',
+    'resumeAll': 'সব আবার শুরু',
+    'wifiOnly': 'শুধু Wi-Fi-তে ডাউনলোড',
+    'folderName': 'ডাউনলোড ফোল্ডারের নাম',
+    'torrentTitle': 'টরেন্ট / ম্যাগনেট লিংক',
+    'torrentBody': 'SSDM-এ এখনো বিল্ট-ইন টরেন্ট ইঞ্জিন নেই (পরিকল্পনায় আছে)। ইনস্টল করা টরেন্ট অ্যাপে খুলবেন?',
+    'openTorrentApp': 'টরেন্ট অ্যাপ খুলুন',
+    'downloadTorrentFile': '.torrent ফাইল ডাউনলোড',
+    'detectedMedia': 'পাওয়া মিডিয়া',
+    'noTorrentApp':
+        'কোনো টরেন্ট অ্যাপ পাওয়া যায়নি। একটি ইনস্টল করে আবার চেষ্টা করুন।',
+    'completedSnack': 'ডাউনলোড সম্পূর্ণ',
+    'wifiBlocked': 'Wi-Fi-এর অপেক্ষায় (শুধু Wi-Fi চালু আছে)',
+    'freeNote': 'সম্পূর্ণ ফ্রি। সিরিয়াল নেই, ট্রায়াল নেই, পপআপ নেই।',
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+enum DlStatus { queued, downloading, paused, completed, failed }
+
+class Segment {
+  int start;
+  int end; // inclusive
+  int downloaded;
+  Segment(this.start, this.end, [this.downloaded = 0]);
+  int get length => end - start + 1;
+  bool get done => downloaded >= length;
+  Map<String, dynamic> toJson() => {'s': start, 'e': end, 'd': downloaded};
+  factory Segment.fromJson(Map<String, dynamic> j) =>
+      Segment(j['s'] as int, j['e'] as int, (j['d'] as num?)?.toInt() ?? 0);
+}
+
+class DownloadItem {
+  final String id;
+  String url;
+  String fileName;
+  int totalBytes; // -1 unknown
+  List<Segment> segments;
+  DlStatus status;
+  String? error;
+  String? savePath;
+  String? dirPath;
+  final int createdAt;
+  int connections;
+  double speedBps = 0;
+  bool pauseRequested = false;
+  HttpClient? activeClient;
+  int _lastBytes = 0;
+  int _lastMs = 0;
+
+  DownloadItem({
+    required this.id,
+    required this.url,
+    required this.fileName,
+    this.totalBytes = -1,
+    List<Segment>? segments,
+    this.status = DlStatus.queued,
+    this.error,
+    this.savePath,
+    this.dirPath,
+    required this.createdAt,
+    this.connections = 4,
+  }) : segments = segments ?? [];
+
+  int get downloadedBytes => segments.fold(0, (a, s) => a + s.downloaded);
+  double get progress =>
+      totalBytes > 0 ? (downloadedBytes / totalBytes).clamp(0, 1) : 0;
+  String get category => categoryForFile(fileName);
+
+  void tickSpeed() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final bytes = downloadedBytes;
+    if (_lastMs > 0 && now > _lastMs) {
+      final inst = (bytes - _lastBytes) * 1000 / (now - _lastMs);
+      speedBps = speedBps == 0 ? inst : speedBps * 0.7 + inst * 0.3;
+    }
+    _lastBytes = bytes;
+    _lastMs = now;
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'url': url,
+    'fileName': fileName,
+    'totalBytes': totalBytes,
+    'segments': segments.map((s) => s.toJson()).toList(),
+    'status': status.name,
+    'error': error,
+    'savePath': savePath,
+    'dirPath': dirPath,
+    'createdAt': createdAt,
+    'connections': connections,
+  };
+
+  factory DownloadItem.fromJson(Map<String, dynamic> j) {
+    var st = DlStatus.values.firstWhere(
+      (e) => e.name == j['status'],
+      orElse: () => DlStatus.paused,
+    );
+    if (st == DlStatus.downloading || st == DlStatus.queued) {
+      st = DlStatus.paused; // resume manually after restart
+    }
+    return DownloadItem(
+      id: j['id'] as String,
+      url: j['url'] as String,
+      fileName: j['fileName'] as String,
+      totalBytes: (j['totalBytes'] as num?)?.toInt() ?? -1,
+      segments: ((j['segments'] as List?) ?? [])
+          .map((e) => Segment.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      status: st,
+      error: j['error'] as String?,
+      savePath: j['savePath'] as String?,
+      dirPath: j['dirPath'] as String?,
+      createdAt: (j['createdAt'] as num?)?.toInt() ?? 0,
+      connections: (j['connections'] as num?)?.toInt() ?? 4,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Global speed limiter (token pacing)
+// ---------------------------------------------------------------------------
+
+class SpeedLimiter {
+  int limitKBs = 0; // 0 = unlimited
+  DateTime _nextSlot = DateTime.now();
+  Future<void> _chain = Future.value();
+
+  Future<void> acquire(int bytes) {
+    if (limitKBs <= 0) return Future.value();
+    final completer = Completer<void>();
+    _chain = _chain.then((_) async {
+      final now = DateTime.now();
+      if (_nextSlot.isBefore(now)) _nextSlot = now;
+      final wait = _nextSlot.difference(now);
+      final durationMs = (bytes / (limitKBs * 1024) * 1000).ceil();
+      _nextSlot = _nextSlot.add(Duration(milliseconds: durationMs));
+      if (wait.inMilliseconds > 0) await Future.delayed(wait);
+      completer.complete();
+    });
+    return completer.future;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Download manager / engine
+// ---------------------------------------------------------------------------
+
+class DownloadManager extends ChangeNotifier {
+  final List<DownloadItem> items = [];
+  final SpeedLimiter limiter = SpeedLimiter();
+  SharedPreferences? _prefs;
+  Directory? saveDir;
+
+  int connections = 4;
+  int maxConcurrent = 2;
+  ThemeMode themeMode = ThemeMode.system;
+  String language = 'en';
+  String? lastClipboardOffered;
+  bool wifiOnly = false;
+  bool wifiBlocked = false;
+  String folderName = 'SSDM';
+  void Function(DownloadItem)? onItemCompleted;
+  Timer? _persistTimer;
+  Timer? _uiTimer;
+
+  String t(String key) =>
+      kStrings[language]?[key] ?? kStrings['en']![key] ?? key;
+
+  int get activeCount =>
+      items.where((i) => i.status == DlStatus.downloading).length;
+  double get totalSpeed => items
+      .where((i) => i.status == DlStatus.downloading)
+      .fold(0.0, (a, i) => a + i.speedBps);
+  int get totalDownloaded => items.fold(0, (a, i) => a + i.downloadedBytes);
+
+  Future<void> init() async {
+    _prefs = await SharedPreferences.getInstance();
+    connections = _prefs!.getInt('connections') ?? 4;
+    maxConcurrent = _prefs!.getInt('maxConcurrent') ?? 2;
+    limiter.limitKBs = _prefs!.getInt('speedLimitKBs') ?? 0;
+    language = _prefs!.getString('language') ?? 'en';
+    wifiOnly = _prefs!.getBool('wifiOnly') ?? false;
+    folderName = _prefs!.getString('folderName') ?? 'SSDM';
+    themeMode = switch (_prefs!.getString('theme')) {
+      'light' => ThemeMode.light,
+      'dark' => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
+    final raw = _prefs!.getString('downloads');
+    if (raw != null) {
+      try {
+        for (final e in jsonDecode(raw) as List) {
+          items.add(DownloadItem.fromJson(e as Map<String, dynamic>));
+        }
+      } catch (_) {}
+    }
+    Directory? base;
+    try {
+      base = await getExternalStorageDirectory();
+    } catch (_) {}
+    base ??= await getApplicationDocumentsDirectory();
+    saveDir = Directory('${base.path}/$folderName');
+    await saveDir!.create(recursive: true);
+    _uiTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      var any = false;
+      for (final i in items) {
+        if (i.status == DlStatus.downloading) {
+          i.tickSpeed();
+          any = true;
+        }
+      }
+      if (any) notifyListeners();
+      if (wifiBlocked) _pump();
+    });
+    notifyListeners();
+  }
+
+  Future<void> saveSettings() async {
+    final p = _prefs;
+    if (p == null) return;
+    await p.setInt('connections', connections);
+    await p.setInt('maxConcurrent', maxConcurrent);
+    await p.setInt('speedLimitKBs', limiter.limitKBs);
+    await p.setString('language', language);
+    await p.setString('theme', themeMode.name);
+    await p.setBool('wifiOnly', wifiOnly);
+    await p.setString('folderName', folderName);
+    notifyListeners();
+  }
+
+  void persist() {
+    _persistTimer?.cancel();
+    _persistTimer = Timer(const Duration(milliseconds: 800), () {
+      _prefs?.setString(
+        'downloads',
+        jsonEncode(items.map((i) => i.toJson()).toList()),
+      );
+    });
+  }
+
+  bool isDuplicate(String url) => items.any((i) => i.url == url);
+
+  DownloadItem add(String url, {String? fileName}) {
+    final item = DownloadItem(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      url: url,
+      fileName: sanitizeFileName(fileName ?? fileNameFromUrl(url)),
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+      connections: connections,
+      dirPath: saveDir?.path,
+    );
+    items.insert(0, item);
+    persist();
+    notifyListeners();
+    _pump();
+    return item;
+  }
+
+  bool _pumping = false;
+  Future<void> _pump() async {
+    if (_pumping) return;
+    _pumping = true;
+    try {
+      if (wifiOnly && items.any((i) => i.status == DlStatus.queued)) {
+        var onWifi = true;
+        try {
+          onWifi = await systemChannel.invokeMethod<bool>('isWifi') ?? true;
+        } catch (_) {}
+        wifiBlocked = !onWifi;
+        if (!onWifi) {
+          notifyListeners();
+          return;
+        }
+      } else {
+        wifiBlocked = false;
+      }
+      for (final item in items.reversed) {
+        if (activeCount >= maxConcurrent) break;
+        if (item.status == DlStatus.queued) {
+          _run(item);
+        }
+      }
+    } finally {
+      _pumping = false;
+    }
+  }
+
+  void pauseAll() {
+    for (final i in items) {
+      if (i.status == DlStatus.downloading || i.status == DlStatus.queued) {
+        pause(i);
+      }
+    }
+    notifyListeners();
+  }
+
+  void resumeAll() {
+    for (final i in items) {
+      if (i.status == DlStatus.paused || i.status == DlStatus.failed) {
+        i.pauseRequested = false;
+        i.error = null;
+        i.status = DlStatus.queued;
+      }
+    }
+    persist();
+    notifyListeners();
+    _pump();
+  }
+
+  void pause(DownloadItem item) {
+    item.pauseRequested = true;
+    item.activeClient?.close(force: true);
+    if (item.status == DlStatus.queued) {
+      item.status = DlStatus.paused;
+      persist();
+      notifyListeners();
+    }
+  }
+
+  void resume(DownloadItem item) {
+    item.pauseRequested = false;
+    item.error = null;
+    item.status = DlStatus.queued;
+    persist();
+    notifyListeners();
+    _pump();
+  }
+
+  Future<void> restart(DownloadItem item) async {
+    pause(item);
+    await Future.delayed(const Duration(milliseconds: 300));
+    final part = _partFile(item);
+    if (await part.exists()) await part.delete();
+    item.segments = [];
+    item.totalBytes = -1;
+    item.savePath = null;
+    resume(item);
+  }
+
+  Future<void> delete(DownloadItem item, {bool deleteFile = false}) async {
+    pause(item);
+    items.remove(item);
+    final part = _partFile(item);
+    if (await part.exists()) await part.delete();
+    if (deleteFile && item.savePath != null) {
+      final f = File(item.savePath!);
+      if (await f.exists()) await f.delete();
+    }
+    persist();
+    notifyListeners();
+    _pump();
+  }
+
+  File _partFile(DownloadItem item) =>
+      File('${item.dirPath ?? saveDir!.path}/${item.fileName}.ssdm.part');
+
+  Future<String> _uniqueFinalPath(String fileName, [String? dir]) async {
+    final base = dir ?? saveDir!.path;
+    var candidate = '$base/$fileName';
+    if (!await File(candidate).exists()) return candidate;
+    final dot = fileName.lastIndexOf('.');
+    final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+    final ext = dot > 0 ? fileName.substring(dot) : '';
+    for (var i = 1; ; i++) {
+      candidate = '$base/$stem ($i)$ext';
+      if (!await File(candidate).exists()) return candidate;
+    }
+  }
+
+  HttpClient _newClient(DownloadItem item) {
+    final c = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 30)
+      ..userAgent = 'SSDM/1.0 (Android)';
+    item.activeClient = c;
+    return c;
+  }
+
+  /// Probe size / range support / filename. Returns acceptRanges.
+  Future<bool> _probe(DownloadItem item, HttpClient client) async {
+    final req = await client.getUrl(Uri.parse(item.url));
+    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
+    final resp = await req.close();
+    final disposition = resp.headers.value('content-disposition') ?? '';
+    final fnMatch = RegExp(r'''filename\*?=(?:UTF-8'')?"?([^";]+)"?''')
+        .firstMatch(disposition);
+    if (fnMatch != null &&
+        (item.fileName == 'download.bin' || !item.fileName.contains('.'))) {
+      item.fileName = sanitizeFileName(Uri.decodeComponent(fnMatch.group(1)!));
+    }
+    var acceptRanges = false;
+    if (resp.statusCode == 206) {
+      acceptRanges = true;
+      final cr = resp.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+      final total = cr.contains('/') ? cr.split('/').last : '';
+      item.totalBytes = int.tryParse(total) ?? item.totalBytes;
+    } else if (resp.statusCode == 200) {
+      item.totalBytes = resp.contentLength;
+      acceptRanges = (resp.headers.value(HttpHeaders.acceptRangesHeader) ?? '')
+          .contains('bytes');
+    } else {
+      await resp.drain<void>().catchError((_) {});
+      throw HttpException('HTTP ${resp.statusCode}');
+    }
+    await resp.drain<void>().catchError((_) {});
+    return acceptRanges;
+  }
+
+  Future<void> _run(DownloadItem item) async {
+    item.status = DlStatus.downloading;
+    item.pauseRequested = false;
+    item.error = null;
+    notifyListeners();
+    final client = _newClient(item);
+    try {
+      var acceptRanges = item.segments.isNotEmpty;
+      if (item.segments.isEmpty) {
+        acceptRanges = await _probe(item, client);
+        if (item.pauseRequested) throw const _Paused();
+        _buildSegments(item, acceptRanges);
+      }
+      final part = _partFile(item);
+      if (!await part.exists()) await part.create(recursive: true);
+      if (item.totalBytes > 0) {
+        final raf = await part.open(mode: FileMode.append);
+        if (await raf.length() < item.totalBytes) {
+          await raf.truncate(item.totalBytes);
+        }
+        await raf.close();
+      }
+      persist();
+      await Future.wait(
+        item.segments
+            .where((s) => !s.done)
+            .map((s) => _runSegment(item, client, s, acceptRanges)),
+      );
+      if (item.pauseRequested) throw const _Paused();
+      // Verify size when known.
+      if (item.totalBytes > 0 && item.downloadedBytes < item.totalBytes) {
+        throw const HttpException('Download incomplete');
+      }
+      final finalPath = await _uniqueFinalPath(item.fileName, item.dirPath);
+      await part.rename(finalPath);
+      item.savePath = finalPath;
+      item.status = DlStatus.completed;
+      item.speedBps = 0;
+      onItemCompleted?.call(item);
+    } on _Paused {
+      item.status = DlStatus.paused;
+      item.speedBps = 0;
+    } catch (e) {
+      if (item.pauseRequested) {
+        item.status = DlStatus.paused;
+      } else {
+        item.status = DlStatus.failed;
+        item.error = '$e';
+      }
+      item.speedBps = 0;
+    } finally {
+      client.close(force: true);
+      item.activeClient = null;
+      persist();
+      notifyListeners();
+      _pump();
+    }
+  }
+
+  void _buildSegments(DownloadItem item, bool acceptRanges) {
+    if (item.totalBytes <= 0 || !acceptRanges) {
+      item.segments = [Segment(0, max(0, item.totalBytes - 1))];
+      return;
+    }
+    final n = item.connections.clamp(1, 16);
+    final chunk = (item.totalBytes / n).ceil();
+    item.segments = [
+      for (var i = 0; i < n; i++)
+        if (i * chunk < item.totalBytes)
+          Segment(i * chunk, min(item.totalBytes - 1, (i + 1) * chunk - 1)),
+    ];
+  }
+
+  Future<void> _runSegment(
+    DownloadItem item,
+    HttpClient client,
+    Segment seg,
+    bool acceptRanges,
+  ) async {
+    if (seg.done) return;
+    final req = await client.getUrl(Uri.parse(item.url));
+    final useRange = acceptRanges && item.totalBytes > 0;
+    if (useRange) {
+      req.headers.set(
+        HttpHeaders.rangeHeader,
+        'bytes=${seg.start + seg.downloaded}-${seg.end}',
+      );
+    }
+    final resp = await req.close();
+    if (resp.statusCode != 200 && resp.statusCode != 206) {
+      await resp.drain<void>().catchError((_) {});
+      throw HttpException('HTTP ${resp.statusCode}');
+    }
+    if (useRange && resp.statusCode == 200 && seg.start + seg.downloaded > 0) {
+      await resp.drain<void>().catchError((_) {});
+      throw const HttpException(
+        'Server does not support resume (Range ignored)',
+      );
+    }
+    final raf = await _partFile(item).open(mode: FileMode.append);
+    try {
+      await raf.setPosition(seg.start + seg.downloaded);
+      await for (final chunk in resp) {
+        if (item.pauseRequested) throw const _Paused();
+        await limiter.acquire(chunk.length);
+        if (item.pauseRequested) throw const _Paused();
+        await raf.writeFrom(chunk);
+        seg.downloaded += chunk.length;
+        if (item.totalBytes <= 0) {
+          // Unknown size: grow segment end as data arrives.
+          seg.end = seg.start + seg.downloaded - 1;
+          item.totalBytes = seg.downloaded;
+        }
+        persist();
+      }
+    } finally {
+      await raf.close();
+    }
+  }
+
+  Future<String> sha256Of(DownloadItem item) async {
+    final path = item.savePath;
+    if (path == null) throw StateError('File not downloaded yet');
+    final digest = await sha256.bind(File(path).openRead()).first;
+    return digest.toString();
+  }
+
+  @override
+  void dispose() {
+    _uiTimer?.cancel();
+    _persistTimer?.cancel();
+    super.dispose();
+  }
+}
+
+class _Paused implements Exception {
+  const _Paused();
+}
+
+// ---------------------------------------------------------------------------
+// App / UI
+// ---------------------------------------------------------------------------
+
+final manager = DownloadManager();
+const shareChannel = MethodChannel('ssdm/share');
+const systemChannel = MethodChannel('ssdm/system');
+final navigatorKey = GlobalKey<NavigatorState>();
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await manager.init();
+  runApp(const SsdmApp());
+}
+
+class SsdmApp extends StatelessWidget {
+  const SsdmApp({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: manager,
+      builder: (context, _) => MaterialApp(
+        title: 'SS Download Manager',
+        navigatorKey: navigatorKey,
+        debugShowCheckedModeBanner: false,
+        themeMode: manager.themeMode,
+        theme: ThemeData(
+          useMaterial3: true,
+          colorSchemeSeed: const Color(0xFF1565C0),
+          brightness: Brightness.light,
+        ),
+        darkTheme: ThemeData(
+          useMaterial3: true,
+          colorSchemeSeed: const Color(0xFF1565C0),
+          brightness: Brightness.dark,
+        ),
+        home: const HomePage(),
+      ),
+    );
+  }
+}
+
+class DownloadsPage extends StatefulWidget {
+  const DownloadsPage({super.key});
+  @override
+  State<DownloadsPage> createState() => _DownloadsPageState();
+}
+
+class _DownloadsPageState extends State<DownloadsPage>
+    with WidgetsBindingObserver {
+  String _category = 'All';
+  String _query = '';
+  final Set<String> _offeredLinks = {};
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    manager.onItemCompleted = (item) {
+      final ctx = navigatorKey.currentContext;
+      if (ctx != null) {
+        ScaffoldMessenger.of(ctx).showSnackBar(
+          SnackBar(
+            content: Text('${manager.t('completedSnack')}: ${item.fileName}'),
+            action: item.savePath == null
+                ? null
+                : SnackBarAction(
+                    label: manager.t('openFile'),
+                    onPressed: () => OpenFilex.open(item.savePath!),
+                  ),
+          ),
+        );
+      }
+    };
+    shareChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onSharedText') {
+        final text = call.arguments as String?;
+        final url = text == null ? null : firstUrlInText(text);
+        if (url != null && mounted) _handleIncomingLink(url);
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // Shared text from cold start.
+      try {
+        final shared = await shareChannel.invokeMethod<String>('getSharedText');
+        final url = shared == null ? null : firstUrlInText(shared);
+        if (url != null && mounted) {
+          _handleIncomingLink(url);
+          return;
+        }
+      } catch (_) {}
+      _offerClipboard();
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _offerClipboard();
+    }
+  }
+
+  /// Share / clipboard entry point: video links go straight to the
+  /// quality picker; other links open the Add dialog prefilled.
+  void _handleIncomingLink(String url) {
+    if (isVideoPageUrl(url)) {
+      showVideoQualityPicker(context, url);
+    } else {
+      _openAdd(initialUrl: url);
+    }
+  }
+
+  Future<void> _offerClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final url = data?.text == null ? null : firstUrlInText(data!.text!);
+    if (url == null || !mounted) return;
+    if (_offeredLinks.contains(url)) return;
+    if (manager.lastClipboardOffered == url) return;
+    if (manager.isDuplicate(url)) return;
+    _offeredLinks.add(url);
+    manager.lastClipboardOffered = url;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.link, size: 36),
+        title: Text(manager.t('linkDetected')),
+        content: Text(url, maxLines: 3, overflow: TextOverflow.ellipsis),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(manager.t('cancel')),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.download),
+            label: Text(manager.t('download')),
+          ),
+        ],
+      ),
+    );
+    if (go == true && mounted) _handleIncomingLink(url);
+  }
+
+  void _openAdd({String? initialUrl}) {
+    showDialog(
+      context: context,
+      builder: (_) => AddDownloadDialog(initialUrl: initialUrl),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: manager,
+      builder: (context, _) {
+        final cats = ['All', 'Completed', ...kCategoryExts.keys, 'Other'];
+        final visible = manager.items.where((i) {
+          if (_category == 'Completed') {
+            if (i.status != DlStatus.completed) return false;
+          } else if (_category != 'All' && i.category != _category) {
+            return false;
+          }
+          if (_query.isNotEmpty &&
+              !i.fileName.toLowerCase().contains(_query.toLowerCase()) &&
+              !i.url.toLowerCase().contains(_query.toLowerCase())) {
+            return false;
+          }
+          return true;
+        }).toList();
+        return Scaffold(
+          appBar: AppBar(
+            title: Text(manager.t('appTitle')),
+            actions: [
+              if (manager.activeCount > 0)
+                Center(
+                  child: Text(
+                    formatSpeed(manager.totalSpeed),
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
+              IconButton(
+                icon: const Icon(Icons.pause_circle_outline),
+                tooltip: manager.t('pauseAll'),
+                onPressed: manager.pauseAll,
+              ),
+              IconButton(
+                icon: const Icon(Icons.play_circle_outline),
+                tooltip: manager.t('resumeAll'),
+                onPressed: manager.resumeAll,
+              ),
+              IconButton(
+                icon: const Icon(Icons.settings),
+                tooltip: manager.t('settings'),
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const SettingsPage()),
+                ),
+              ),
+            ],
+          ),
+          floatingActionButton: FloatingActionButton.extended(
+            onPressed: () => _openAdd(),
+            icon: const Icon(Icons.add),
+            label: Text(manager.t('addDownload')),
+          ),
+          body: Column(
+            children: [
+              Card(
+                margin: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+                    children: [
+                      _stat(
+                        manager.t('totalDownloaded'),
+                        formatBytes(manager.totalDownloaded),
+                      ),
+                      _stat(
+                        manager.t('activeSpeed'),
+                        formatSpeed(manager.totalSpeed),
+                      ),
+                      _stat(manager.t('downloading'), '${manager.activeCount}'),
+                    ],
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                child: TextField(
+                  decoration: InputDecoration(
+                    prefixIcon: const Icon(Icons.search),
+                    hintText: manager.t('search'),
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  onChanged: (v) => setState(() => _query = v),
+                ),
+              ),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    for (final c in cats)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: FilterChip(
+                          label: Text(
+                            c == 'All'
+                                ? manager.t('all')
+                                : c == 'Completed'
+                                ? manager.t('completed')
+                                : c,
+                          ),
+                          selected: _category == c,
+                          onSelected: (_) => setState(() => _category = c),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (manager.wifiBlocked)
+                MaterialBanner(
+                  content: Text(manager.t('wifiBlocked')),
+                  leading: const Icon(Icons.wifi_off),
+                  actions: [
+                    TextButton(
+                      onPressed: () {
+                        manager.wifiOnly = false;
+                        manager.saveSettings();
+                        manager.resumeAll();
+                      },
+                      child: Text(manager.t('download')),
+                    ),
+                  ],
+                ),
+              Expanded(
+                child: visible.isEmpty
+                    ? Center(child: Text(manager.t('empty')))
+                    : ListView.builder(
+                        itemCount: visible.length,
+                        itemBuilder: (context, idx) =>
+                            DownloadTile(item: visible[idx]),
+                      ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _stat(String label, String value) => Column(
+    children: [
+      Text(
+        value,
+        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+      ),
+      Text(label, style: const TextStyle(fontSize: 12)),
+    ],
+  );
+}
+
+Color categoryColor(String cat) => switch (cat) {
+  'Video' => Colors.red,
+  'Music' => Colors.purple,
+  'Images' => Colors.teal,
+  'Documents' => Colors.blue,
+  'Archives' => Colors.orange,
+  'Apps' => Colors.green,
+  _ => Colors.grey,
+};
+
+IconData categoryIcon(String cat) => switch (cat) {
+  'Video' => Icons.movie,
+  'Music' => Icons.music_note,
+  'Images' => Icons.image,
+  'Documents' => Icons.description,
+  'Archives' => Icons.folder_zip,
+  'Apps' => Icons.android,
+  _ => Icons.insert_drive_file,
+};
+
+class DownloadTile extends StatelessWidget {
+  final DownloadItem item;
+  const DownloadTile({super.key, required this.item});
+
+  @override
+  Widget build(BuildContext context) {
+    final statusText = manager.t(item.status.name);
+    final sizeText = item.totalBytes > 0
+        ? '${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}'
+        : formatBytes(item.downloadedBytes);
+    final extra = item.status == DlStatus.downloading
+        ? ' • ${formatSpeed(item.speedBps)} • ETA ${formatEta(item.totalBytes - item.downloadedBytes, item.speedBps)}'
+        : '';
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: categoryColor(item.category).withValues(alpha: 0.15),
+          child: Icon(
+            categoryIcon(item.category),
+            color: categoryColor(item.category),
+          ),
+        ),
+        title: Text(
+          item.fileName,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(height: 4),
+            LinearProgressIndicator(
+              value: item.status == DlStatus.completed
+                  ? 1
+                  : (item.totalBytes > 0 ? item.progress : null),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '$statusText • $sizeText$extra',
+              style: const TextStyle(fontSize: 12),
+            ),
+            if (item.error != null)
+              Text(
+                item.error!,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+          ],
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (item.status == DlStatus.downloading ||
+                item.status == DlStatus.queued)
+              IconButton(
+                icon: const Icon(Icons.pause),
+                tooltip: manager.t('pause'),
+                onPressed: () => manager.pause(item),
+              ),
+            if (item.status == DlStatus.paused ||
+                item.status == DlStatus.failed)
+              IconButton(
+                icon: const Icon(Icons.play_arrow),
+                tooltip: manager.t('resume'),
+                onPressed: () => manager.resume(item),
+              ),
+            PopupMenuButton<String>(
+              onSelected: (v) => _onMenu(context, v),
+              itemBuilder: (_) => [
+                if (item.status == DlStatus.completed)
+                  PopupMenuItem(
+                    value: 'open',
+                    child: Text(manager.t('openFile')),
+                  ),
+                PopupMenuItem(
+                  value: 'restart',
+                  child: Text(manager.t('restart')),
+                ),
+                PopupMenuItem(value: 'copy', child: Text(manager.t('copyUrl'))),
+                PopupMenuItem(
+                  value: 'props',
+                  child: Text(manager.t('properties')),
+                ),
+                PopupMenuItem(
+                  value: 'delete',
+                  child: Text(manager.t('delete')),
+                ),
+              ],
+            ),
+          ],
+        ),
+        onTap: item.status == DlStatus.completed && item.savePath != null
+            ? () => OpenFilex.open(item.savePath!)
+            : null,
+      ),
+    );
+  }
+
+  Future<void> _onMenu(BuildContext context, String v) async {
+    switch (v) {
+      case 'open':
+        if (item.savePath != null) await OpenFilex.open(item.savePath!);
+      case 'restart':
+        await manager.restart(item);
+      case 'copy':
+        await Clipboard.setData(ClipboardData(text: item.url));
+      case 'props':
+        if (context.mounted) {
+          showDialog(
+            context: context,
+            builder: (_) => PropertiesDialog(item: item),
+          );
+        }
+      case 'delete':
+        var deleteFile = false;
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => StatefulBuilder(
+            builder: (ctx, setS) => AlertDialog(
+              title: Text(manager.t('delete')),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(item.fileName),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(manager.t('deleteFileToo')),
+                    value: deleteFile,
+                    onChanged: (x) => setS(() => deleteFile = x ?? false),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: Text(manager.t('cancel')),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: Text(manager.t('delete')),
+                ),
+              ],
+            ),
+          ),
+        );
+        if (ok == true) {
+          await manager.delete(item, deleteFile: deleteFile);
+        }
+    }
+  }
+}
+
+class PropertiesDialog extends StatefulWidget {
+  final DownloadItem item;
+  const PropertiesDialog({super.key, required this.item});
+  @override
+  State<PropertiesDialog> createState() => _PropertiesDialogState();
+}
+
+class _PropertiesDialogState extends State<PropertiesDialog> {
+  String? _hash;
+  bool _busy = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final i = widget.item;
+    return AlertDialog(
+      title: Text(manager.t('properties')),
+      content: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              i.fileName,
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            Text('${manager.t('status')}: ${manager.t(i.status.name)}'),
+            Text(
+              '${manager.t('size')}: ${formatBytes(i.downloadedBytes)} / ${i.totalBytes > 0 ? formatBytes(i.totalBytes) : '?'}',
+            ),
+            Text(
+              '${manager.t('path')}: ${i.savePath ?? manager.saveDir?.path ?? ''}',
+            ),
+            const SizedBox(height: 8),
+            SelectableText(i.url, style: const TextStyle(fontSize: 12)),
+            const SizedBox(height: 12),
+            if (_hash != null)
+              SelectableText(
+                '${manager.t('sha256')}:\n$_hash',
+                style: const TextStyle(fontSize: 11),
+              )
+            else if (i.status == DlStatus.completed)
+              OutlinedButton(
+                onPressed: _busy
+                    ? null
+                    : () async {
+                        setState(() => _busy = true);
+                        try {
+                          final h = await manager.sha256Of(i);
+                          if (mounted) setState(() => _hash = h);
+                        } catch (e) {
+                          if (mounted) setState(() => _hash = '$e');
+                        } finally {
+                          if (mounted) setState(() => _busy = false);
+                        }
+                      },
+                child: Text('${manager.t('compute')} ${manager.t('sha256')}'),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(manager.t('close')),
+        ),
+      ],
+    );
+  }
+}
+
+class AddDownloadDialog extends StatefulWidget {
+  final String? initialUrl;
+  const AddDownloadDialog({super.key, this.initialUrl});
+  @override
+  State<AddDownloadDialog> createState() => _AddDownloadDialogState();
+}
+
+class _AddDownloadDialogState extends State<AddDownloadDialog> {
+  late final TextEditingController _url;
+  final TextEditingController _name = TextEditingController();
+  bool _fetching = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _url = TextEditingController(text: widget.initialUrl ?? '');
+    _url.addListener(() => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _url.dispose();
+    _name.dispose();
+    super.dispose();
+  }
+
+  String get _trimmed => _url.text.trim();
+  bool get _isVideo => isVideoPageUrl(_trimmed);
+
+  Future<void> _paste() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (data?.text != null) {
+      _url.text = firstUrlInText(data!.text!) ?? data.text!.trim();
+    }
+  }
+
+  Future<bool> _confirmDuplicate(String url) async {
+    if (!manager.isDuplicate(url)) return true;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(manager.t('duplicateTitle')),
+        content: Text(manager.t('duplicateBody')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(manager.t('cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(manager.t('addAnyway')),
+          ),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
+  Future<void> _addDirect() async {
+    final url = _trimmed;
+    if (url.toLowerCase().startsWith('magnet:') ||
+        url.toLowerCase().contains('.torrent')) {
+      await showTorrentDialog(context, url);
+      if (mounted) Navigator.pop(context);
+      return;
+    }
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        !(uri.scheme == 'http' || uri.scheme == 'https') ||
+        uri.host.isEmpty) {
+      setState(() => _error = manager.t('invalidUrl'));
+      return;
+    }
+    if (isBatchPattern(url)) {
+      for (final u in expandBatchPattern(url)) {
+        manager.add(u);
+      }
+      if (mounted) Navigator.pop(context);
+      return;
+    }
+    if (!await _confirmDuplicate(url)) return;
+    manager.add(
+      url,
+      fileName: _name.text.trim().isEmpty ? null : _name.text.trim(),
+    );
+    if (mounted) Navigator.pop(context);
+  }
+
+  Future<void> _fetchVideo() async {
+    setState(() {
+      _fetching = true;
+      _error = null;
+    });
+    try {
+      final info = await fetchVideoInfo(_trimmed);
+      if (!mounted) return;
+      final chosen = await showDialog<VideoFormat>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(manager.t('chooseQuality')),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                Text(
+                  info.title,
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                Text(info.source, style: const TextStyle(fontSize: 12)),
+                const Divider(),
+                for (final f in info.formats)
+                  ListTile(
+                    leading: Icon(
+                      f.audioOnly ? Icons.audiotrack : Icons.videocam,
+                    ),
+                    title: Text(f.label),
+                    subtitle: f.sizeBytes != null
+                        ? Text(formatBytes(f.sizeBytes!))
+                        : null,
+                    onTap: () => Navigator.pop(ctx, f),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(manager.t('cancel')),
+            ),
+          ],
+        ),
+      );
+      if (chosen == null || !mounted) return;
+      if (!await _confirmDuplicate(chosen.url)) return;
+      final base = sanitizeFileName(info.title);
+      manager.add(chosen.url, fileName: '$base.${chosen.container}');
+      if (mounted) Navigator.pop(context);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _fetching = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(manager.t('addDownload')),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _url,
+              keyboardType: TextInputType.url,
+              maxLines: 2,
+              decoration: InputDecoration(
+                labelText: manager.t('url'),
+                border: const OutlineInputBorder(),
+                suffixIcon: IconButton(
+                  icon: const Icon(Icons.content_paste),
+                  tooltip: manager.t('paste'),
+                  onPressed: _paste,
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(manager.t('batchHint'), style: const TextStyle(fontSize: 12)),
+            if (_isVideo) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  const Icon(Icons.smart_display, size: 18),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      manager.t('videoDetected'),
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 12),
+            TextField(
+              controller: _name,
+              decoration: InputDecoration(
+                labelText: manager.t('fileNameOptional'),
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            if (_fetching) ...[
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(manager.t('fetching')),
+                ],
+              ),
+            ],
+            if (_error != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                _error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(manager.t('cancel')),
+        ),
+        if (_isVideo)
+          FilledButton.icon(
+            onPressed: _fetching ? null : _fetchVideo,
+            icon: const Icon(Icons.video_library),
+            label: Text(manager.t('fetchVideo')),
+          ),
+        FilledButton(
+          onPressed: _fetching ? null : _addDirect,
+          child: Text(manager.t('download')),
+        ),
+      ],
+    );
+  }
+}
+
+class SettingsPage extends StatelessWidget {
+  const SettingsPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: manager,
+      builder: (context, _) => Scaffold(
+        appBar: AppBar(title: Text(manager.t('settings'))),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Text(
+              manager.t('connections'),
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Slider(
+                    value: manager.connections.toDouble(),
+                    min: 1,
+                    max: 16,
+                    divisions: 15,
+                    label: '${manager.connections}',
+                    onChanged: (v) {
+                      manager.connections = v.round();
+                      manager.saveSettings();
+                    },
+                  ),
+                ),
+                Text('${manager.connections}'),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(
+              manager.t('concurrent'),
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Slider(
+                    value: manager.maxConcurrent.toDouble(),
+                    min: 1,
+                    max: 8,
+                    divisions: 7,
+                    label: '${manager.maxConcurrent}',
+                    onChanged: (v) {
+                      manager.maxConcurrent = v.round();
+                      manager.saveSettings();
+                      manager._pump();
+                    },
+                  ),
+                ),
+                Text('${manager.maxConcurrent}'),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              initialValue: '${manager.limiter.limitKBs}',
+              keyboardType: TextInputType.number,
+              decoration: InputDecoration(
+                labelText: manager.t('speedLimit'),
+                border: const OutlineInputBorder(),
+              ),
+              onFieldSubmitted: (v) {
+                manager.limiter.limitKBs = int.tryParse(v) ?? 0;
+                manager.saveSettings();
+              },
+            ),
+            const SizedBox(height: 12),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(manager.t('wifiOnly')),
+              value: manager.wifiOnly,
+              onChanged: (v) {
+                manager.wifiOnly = v;
+                manager.saveSettings();
+                if (!v) manager.resumeAll();
+              },
+            ),
+            TextFormField(
+              initialValue: manager.folderName,
+              decoration: InputDecoration(
+                labelText: manager.t('folderName'),
+                border: const OutlineInputBorder(),
+              ),
+              onFieldSubmitted: (v) async {
+                final name = sanitizeFileName(v.trim());
+                if (name.isEmpty) return;
+                manager.folderName = name;
+                final parent = manager.saveDir?.parent;
+                if (parent != null) {
+                  manager.saveDir = Directory('${parent.path}/$name');
+                  await manager.saveDir!.create(recursive: true);
+                }
+                manager.saveSettings();
+              },
+            ),
+            const SizedBox(height: 20),
+            Text(
+              manager.t('theme'),
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            SegmentedButton<ThemeMode>(
+              segments: [
+                ButtonSegment(
+                  value: ThemeMode.system,
+                  label: Text(manager.t('system')),
+                ),
+                ButtonSegment(
+                  value: ThemeMode.light,
+                  label: Text(manager.t('light')),
+                ),
+                ButtonSegment(
+                  value: ThemeMode.dark,
+                  label: Text(manager.t('dark')),
+                ),
+              ],
+              selected: {manager.themeMode},
+              onSelectionChanged: (s) {
+                manager.themeMode = s.first;
+                manager.saveSettings();
+              },
+            ),
+            const SizedBox(height: 20),
+            Text(
+              manager.t('language'),
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'en', label: Text('English')),
+                ButtonSegment(value: 'bn', label: Text('বাংলা')),
+              ],
+              selected: {manager.language},
+              onSelectionChanged: (s) {
+                manager.language = s.first;
+                manager.saveSettings();
+              },
+            ),
+            const SizedBox(height: 24),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.folder),
+              title: Text(manager.t('saveFolder')),
+              subtitle: Text(manager.saveDir?.path ?? ''),
+            ),
+            const Divider(),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.info_outline),
+              title: const Text('SS Download Manager v1.0.0'),
+              subtitle: Text(manager.t('freeNote')),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared flows: video quality picker + torrent hand-off
+// ---------------------------------------------------------------------------
+
+Future<void> showTorrentDialog(BuildContext context, String url) async {
+  final isMagnet = url.toLowerCase().startsWith('magnet:');
+  final choice = await showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      icon: const Icon(Icons.swap_horiz, size: 36),
+      title: Text(manager.t('torrentTitle')),
+      content: Text(manager.t('torrentBody')),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: Text(manager.t('cancel')),
+        ),
+        if (!isMagnet)
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'file'),
+            child: Text(manager.t('downloadTorrentFile')),
+          ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, 'app'),
+          child: Text(manager.t('openTorrentApp')),
+        ),
+      ],
+    ),
+  );
+  if (choice == 'file') {
+    manager.add(url);
+  } else if (choice == 'app') {
+    var ok = false;
+    try {
+      ok =
+          await systemChannel.invokeMethod<bool>('openExternal', {
+            'url': url,
+          }) ??
+          false;
+    } catch (_) {}
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(manager.t('noTorrentApp'))));
+    }
+  }
+}
+
+/// Fetch formats for a YouTube/Facebook (or generic video) page URL and
+/// show the quality picker; chosen format goes to the download engine.
+Future<void> showVideoQualityPicker(BuildContext context, String url) async {
+  showDialog(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => AlertDialog(
+      content: Row(
+        children: [
+          const CircularProgressIndicator(),
+          const SizedBox(width: 16),
+          Expanded(child: Text(manager.t('fetching'))),
+        ],
+      ),
+    ),
+  );
+  VideoInfo info;
+  try {
+    info = await fetchVideoInfo(url);
+  } catch (e) {
+    if (context.mounted) {
+      Navigator.pop(context); // loading
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+    }
+    return;
+  }
+  if (!context.mounted) return;
+  Navigator.pop(context); // loading
+  final chosen = await showDialog<VideoFormat>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(manager.t('chooseQuality')),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            Text(
+              info.title,
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            Text(info.source, style: const TextStyle(fontSize: 12)),
+            const Divider(),
+            for (final f in info.formats)
+              ListTile(
+                leading: Icon(f.audioOnly ? Icons.audiotrack : Icons.videocam),
+                title: Text(f.label),
+                subtitle: f.sizeBytes != null
+                    ? Text(formatBytes(f.sizeBytes!))
+                    : null,
+                onTap: () => Navigator.pop(ctx, f),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: Text(manager.t('cancel')),
+        ),
+      ],
+    ),
+  );
+  if (chosen != null) {
+    manager.add(
+      chosen.url,
+      fileName: '${sanitizeFileName(info.title)}.${chosen.container}',
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shell with bottom navigation (Downloads / Browser / Settings)
+// ---------------------------------------------------------------------------
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  int _tab = 0;
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: manager,
+      builder: (context, _) => Scaffold(
+        body: IndexedStack(
+          index: _tab,
+          children: const [DownloadsPage(), BrowserPage(), SettingsPage()],
+        ),
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: _tab,
+          onDestinationSelected: (i) => setState(() => _tab = i),
+          destinations: [
+            NavigationDestination(
+              icon: const Icon(Icons.download),
+              label: manager.t('downloads'),
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.language),
+              label: manager.t('browser'),
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.settings),
+              label: manager.t('settings'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in browser with media sniffing
+// ---------------------------------------------------------------------------
+
+class BrowserPage extends StatefulWidget {
+  const BrowserPage({super.key});
+  @override
+  State<BrowserPage> createState() => _BrowserPageState();
+}
+
+class _BrowserPageState extends State<BrowserPage> {
+  late final WebViewController _controller;
+  final TextEditingController _address = TextEditingController();
+  double _progress = 0;
+  String _currentUrl = '';
+  final Set<String> _media = {};
+  Timer? _sniffTimer;
+
+  static const _sniffJs = r'''
+(function() {
+  var found = {};
+  function add(u) {
+    if (!u) return;
+    try {
+      var abs = new URL(u, location.href).href;
+      if (/\.(mp4|webm|m3u8|mp3|m4a)(\?|#|$)/i.test(abs)) found[abs] = 1;
+    } catch (e) {}
+  }
+  document.querySelectorAll('video, audio').forEach(function(v) {
+    add(v.currentSrc); add(v.src);
+  });
+  document.querySelectorAll('source').forEach(function(s) { add(s.src); });
+  try {
+    performance.getEntriesByType('resource').forEach(function(r) { add(r.name); });
+  } catch (e) {}
+  SsdmMedia.postMessage(JSON.stringify(Object.keys(found).slice(0, 50)));
+})();
+''';
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..addJavaScriptChannel(
+        'SsdmMedia',
+        onMessageReceived: (msg) {
+          try {
+            final list = (jsonDecode(msg.message) as List)
+                .map((e) => '$e')
+                .toList();
+            final before = _media.length;
+            _media.addAll(list);
+            if (_media.length != before && mounted) setState(() {});
+          } catch (_) {}
+        },
+      )
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p / 100);
+          },
+          onPageStarted: (url) {
+            _media.clear();
+            if (mounted) {
+              setState(() {
+                _currentUrl = url;
+                _address.text = url;
+              });
+            }
+          },
+          onPageFinished: (url) {
+            _currentUrl = url;
+            _sniff();
+          },
+          onUrlChange: (change) {
+            final url = change.url ?? '';
+            if (mounted && url.isNotEmpty) {
+              setState(() {
+                _currentUrl = url;
+                _address.text = url;
+              });
+            }
+          },
+          onNavigationRequest: (req) {
+            final url = req.url;
+            if (url.toLowerCase().startsWith('magnet:') ||
+                url.toLowerCase().contains('.torrent')) {
+              showTorrentDialog(context, url);
+              return NavigationDecision.prevent;
+            }
+            return NavigationDecision.navigate;
+          },
+        ),
+      )
+      ..loadRequest(Uri.parse('https://www.google.com'));
+    _sniffTimer = Timer.periodic(const Duration(seconds: 3), (_) => _sniff());
+  }
+
+  void _sniff() {
+    _controller.runJavaScript(_sniffJs).catchError((_) {});
+  }
+
+  @override
+  void dispose() {
+    _sniffTimer?.cancel();
+    _address.dispose();
+    super.dispose();
+  }
+
+  void _go(String input) {
+    final text = input.trim();
+    if (text.isEmpty) return;
+    if (text.toLowerCase().startsWith('magnet:')) {
+      showTorrentDialog(context, text);
+      return;
+    }
+    final Uri uri;
+    if (text.startsWith('http://') || text.startsWith('https://')) {
+      uri = Uri.parse(text);
+    } else if (!text.contains(' ') && text.contains('.')) {
+      uri = Uri.parse('https://$text');
+    } else {
+      uri = Uri.parse(
+        'https://www.google.com/search?q=${Uri.encodeQueryComponent(text)}',
+      );
+    }
+    _controller.loadRequest(uri);
+  }
+
+  bool get _isVideoPage => isVideoPageUrl(_currentUrl);
+
+  Future<void> _onFloatingTap() async {
+    if (_isVideoPage) {
+      await showVideoQualityPicker(context, _currentUrl);
+      return;
+    }
+    final media = _media.toList();
+    await showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(
+              title: Text(
+                manager.t('detectedMedia'),
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+            for (final url in media)
+              ListTile(
+                leading: Icon(
+                  url.contains('.mp3') || url.contains('.m4a')
+                      ? Icons.audiotrack
+                      : Icons.videocam,
+                ),
+                title: Text(
+                  fileNameFromUrl(url),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  url,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: FilledButton(
+                  onPressed: () {
+                    manager.add(url);
+                    Navigator.pop(ctx);
+                  },
+                  child: Text(manager.t('download')),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final showFab = _isVideoPage || _media.isNotEmpty;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(manager.t('browser')),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: () async {
+              if (await _controller.canGoBack()) _controller.goBack();
+            },
+          ),
+          IconButton(
+            icon: const Icon(Icons.arrow_forward),
+            onPressed: () async {
+              if (await _controller.canGoForward()) {
+                _controller.goForward();
+              }
+            },
+          ),
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            onPressed: () => _controller.reload(),
+          ),
+        ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(88),
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: TextField(
+                  controller: _address,
+                  keyboardType: TextInputType.url,
+                  textInputAction: TextInputAction.go,
+                  onSubmitted: _go,
+                  decoration: InputDecoration(
+                    hintText: 'Search or enter URL',
+                    prefixIcon: const Icon(Icons.lock_outline, size: 18),
+                    suffixIcon: IconButton(
+                      icon: const Icon(Icons.arrow_forward),
+                      onPressed: () => _go(_address.text),
+                    ),
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                    filled: true,
+                  ),
+                ),
+              ),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+                child: Row(
+                  children: [
+                    for (final (label, url) in [
+                      ('YouTube', 'https://www.youtube.com'),
+                      ('Facebook', 'https://www.facebook.com'),
+                      ('Google', 'https://www.google.com'),
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ActionChip(
+                          label: Text(label),
+                          onPressed: () =>
+                              _controller.loadRequest(Uri.parse(url)),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (_progress > 0 && _progress < 1)
+                LinearProgressIndicator(value: _progress),
+            ],
+          ),
+        ),
+      ),
+      floatingActionButton: showFab
+          ? FloatingActionButton.extended(
+              onPressed: _onFloatingTap,
+              icon: const Icon(Icons.download),
+              label: Text(
+                _isVideoPage ? manager.t('fetchVideo') : '⬇ ${_media.length}',
+              ),
+            )
+          : null,
+      body: WebViewWidget(controller: _controller),
+    );
+  }
+}
