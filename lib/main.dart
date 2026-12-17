@@ -927,11 +927,18 @@ class DownloadManager extends ChangeNotifier {
         final pos = seg.start + seg.downloaded;
         if (pos > seg.end) break;
         final chunkEnd = min(seg.end, pos + _chunkBytes - 1);
-        final req = await client.getUrl(Uri.parse(item.url));
-        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
+        // googlevideo: range goes in the query string (Range header chunks
+        // 403 after ~16 MB); fbcdn: Range header as before.
+        final req = await client.getUrl(
+          Uri.parse(chunkUrlFor(item.url, pos, chunkEnd)),
+        );
+        if (!isGoogleVideoUrl(item.url)) {
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
+        }
         final resp = await req.close();
         if (resp.statusCode != 206 &&
-            !(resp.statusCode == 200 && pos == 0)) {
+            !(resp.statusCode == 200 &&
+                (pos == 0 || isGoogleVideoUrl(item.url)))) {
           await resp.drain<void>().catchError((_) {});
           throw HttpException('HTTP ${resp.statusCode}');
         }
@@ -944,7 +951,9 @@ class DownloadManager extends ChangeNotifier {
           seg.downloaded += chunk.length;
           persist();
         }
-        if (resp.statusCode == 200) break; // whole file streamed at once
+        // googlevideo answers query-range chunks with 200; only a non-
+        // googlevideo 200 means the whole file streamed at once.
+        if (resp.statusCode == 200 && !isGoogleVideoUrl(item.url)) break;
       }
     } finally {
       await raf.close();
@@ -975,11 +984,16 @@ class DownloadManager extends ChangeNotifier {
           if (item.pauseRequested) throw const _Paused();
           final pos = item.audioDownloaded;
           final chunkEnd = min(item.audioBytes - 1, pos + _chunkBytes - 1);
-          final req = await client.getUrl(Uri.parse(item.audioUrl!));
-          req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
+          final req = await client.getUrl(
+            Uri.parse(chunkUrlFor(item.audioUrl!, pos, chunkEnd)),
+          );
+          if (!isGoogleVideoUrl(item.audioUrl!)) {
+            req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
+          }
           final resp = await req.close();
           if (resp.statusCode != 206 &&
-              !(resp.statusCode == 200 && pos == 0)) {
+              !(resp.statusCode == 200 &&
+                  (pos == 0 || isGoogleVideoUrl(item.audioUrl!)))) {
             await resp.drain<void>().catchError((_) {});
             throw HttpException(
               'Audio download failed (HTTP ${resp.statusCode})',
@@ -994,7 +1008,9 @@ class DownloadManager extends ChangeNotifier {
             item.audioDownloaded += chunk.length;
             persist();
           }
-          if (resp.statusCode == 200) break;
+          if (resp.statusCode == 200 && !isGoogleVideoUrl(item.audioUrl!)) {
+            break;
+          }
         }
       } finally {
         await raf.close();

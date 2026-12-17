@@ -131,6 +131,19 @@ bool needsSequentialChunks(String url) {
   return host.contains('googlevideo.com') || host.contains('fbcdn');
 }
 
+bool isGoogleVideoUrl(String url) =>
+    (Uri.tryParse(url)?.host.toLowerCase() ?? '').contains('googlevideo.com');
+
+/// URL for one sequential chunk. googlevideo.com returns HTTP 403 for
+/// Range-header chunks after ~16 MB (verified live), but accepts the range
+/// as a `range=START-END` query parameter for chunk after chunk. Other hosts
+/// (fbcdn) keep using the Range header, so their URL is returned unchanged.
+String chunkUrlFor(String url, int start, int end) {
+  if (!isGoogleVideoUrl(url)) return url;
+  final sep = url.contains('?') ? '&' : '?';
+  return '$url${sep}range=$start-$end';
+}
+
 // ---------------------------------------------------------------------------
 // YouTube (InnerTube)
 // ---------------------------------------------------------------------------
