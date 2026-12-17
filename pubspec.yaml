@@ -1,7 +1,7 @@
 name: ss_download_manager
 description: "SS Download Manager (SSDM) - a free IDM-style download manager for Android with multi-connection downloads, pause/resume, queue, batch download and categories."
 publish_to: 'none'
-version: 1.0.1+2
+version: 1.1.0+3
 
 environment:
   sdk: ^3.5.0
