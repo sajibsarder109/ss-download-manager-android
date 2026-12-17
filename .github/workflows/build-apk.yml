@@ -43,6 +43,42 @@ jobs:
           sed -i -E 's/minSdk = flutter\.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter\.minSdkVersion/minSdkVersion 24/' regen/android/app/build.gradle.kts regen/android/app/build.gradle 2>/dev/null || true
           grep -rn "minSdk" regen/android/app/build.gradle* || true
 
+      - name: Configure release signing (stable keystore)
+        env:
+          SSDM_KEYSTORE_PASSWORD: 4TeN0f8R5Z7xIMj8pQ7BcBiJ
+        run: |
+          # Stable signing key committed in repo (test builds; rotate before Play Store)
+          cp android/app/ssdm-release.jks regen/android/app/ssdm-release.jks
+          python3 - <<'PYEOF'
+          import pathlib, re, sys
+          p = pathlib.Path("regen/android/app/build.gradle.kts")
+          s = p.read_text()
+          signing = """    signingConfigs {
+                  create("release") {
+                      storeFile = file("ssdm-release.jks")
+                      storePassword = System.getenv("SSDM_KEYSTORE_PASSWORD")
+                      keyAlias = "ssdm"
+                      keyPassword = System.getenv("SSDM_KEYSTORE_PASSWORD")
+                  }
+              }
+
+          """
+          if 'create("release")' not in s:
+              s2, n = re.subn(r"(?m)^(\s*)buildTypes\s*\{", signing + r"\1buildTypes {", s, count=1)
+              if n != 1:
+                  sys.exit("ERROR: buildTypes block not found in build.gradle.kts")
+              s = s2
+          s2, n = re.subn(r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
+                          'signingConfig = signingConfigs.getByName("release")', s)
+          if n != 1:
+              sys.exit("ERROR: debug signingConfig line not found/replaced exactly once")
+          s = s2
+          if 'create("release")' not in s or 'getByName("release")' not in s:
+              sys.exit("ERROR: signing patch did not apply")
+          p.write_text(s)
+          print("Release signing configured in build.gradle.kts")
+          PYEOF
+
       - name: Get packages
         working-directory: regen
         run: flutter pub get
@@ -57,6 +93,8 @@ jobs:
 
       - name: Build release APKs (split per ABI)
         working-directory: regen
+        env:
+          SSDM_KEYSTORE_PASSWORD: 4TeN0f8R5Z7xIMj8pQ7BcBiJ
         run: flutter build apk --release --split-per-abi
 
       - name: Upload APKs
