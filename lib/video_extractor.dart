@@ -48,11 +48,49 @@ class VideoInfo {
   final String title;
   final String source; // YouTube / Facebook / Web
   final List<VideoFormat> formats;
+
+  /// Original page URL the formats came from. Kept so the download engine
+  /// can re-fetch fresh media URLs when a googlevideo URL starts returning
+  /// HTTP 403 after its per-URL byte budget is exhausted.
+  final String pageUrl;
   const VideoInfo({
     required this.title,
     required this.source,
     required this.formats,
+    this.pageUrl = '',
   });
+}
+
+/// Pick the format matching a previously chosen quality from a freshly
+/// fetched format list (used when refreshing an expired/403 media URL).
+/// For video: same height if available, else the closest height. For
+/// audio-only: the highest-bitrate audio format. Null when none qualify.
+VideoFormat? matchFormat(
+  List<VideoFormat> formats, {
+  int? height,
+  required bool audioOnly,
+}) {
+  if (audioOnly) {
+    VideoFormat? best;
+    for (final f in formats) {
+      if (!f.audioOnly) continue;
+      if (best == null || (f.bitrate ?? 0) > (best.bitrate ?? 0)) best = f;
+    }
+    return best;
+  }
+  final videos = formats.where((f) => !f.audioOnly).toList();
+  if (videos.isEmpty) return null;
+  if (height == null) return videos.first;
+  VideoFormat? best;
+  for (final f in videos) {
+    if (f.height == height) return f;
+    if (f.height == null) continue;
+    if (best == null ||
+        (f.height! - height).abs() < (best.height! - height).abs()) {
+      best = f;
+    }
+  }
+  return best ?? videos.first;
 }
 
 class VideoExtractException implements Exception {
@@ -149,7 +187,10 @@ String chunkUrlFor(String url, int start, int end) {
 // ---------------------------------------------------------------------------
 
 /// Parse an InnerTube player response. Pure function (testable).
-VideoInfo parseYouTubePlayerResponse(Map<String, dynamic> json) {
+VideoInfo parseYouTubePlayerResponse(
+  Map<String, dynamic> json, {
+  String pageUrl = '',
+}) {
   final details = json['videoDetails'] as Map<String, dynamic>?;
   final title = (details?['title'] as String?)?.trim();
   final playability = json['playabilityStatus'] as Map<String, dynamic>?;
@@ -316,6 +357,7 @@ VideoInfo parseYouTubePlayerResponse(Map<String, dynamic> json) {
     title: (title == null || title.isEmpty) ? 'YouTube video' : title,
     source: 'YouTube',
     formats: formats,
+    pageUrl: pageUrl,
   );
 }
 
@@ -414,7 +456,7 @@ Future<VideoInfo> fetchYouTube(String url) async {
         continue; // try the next client
       }
       final json = jsonDecode(body) as Map<String, dynamic>;
-      return parseYouTubePlayerResponse(json);
+      return parseYouTubePlayerResponse(json, pageUrl: url);
     } on VideoExtractException {
       rethrow; // playability/protected errors are final, not client issues
     } catch (e) {
@@ -582,6 +624,7 @@ Future<VideoInfo> fetchFacebook(String url) async {
           title: _pageTitle(html, 'Facebook video'),
           source: 'Facebook',
           formats: formats,
+          pageUrl: url,
         );
       }
     } catch (_) {
@@ -608,6 +651,7 @@ Future<VideoInfo> fetchGenericPage(String url) async {
     title: _pageTitle(html, 'Web video'),
     source: 'Web',
     formats: formats,
+    pageUrl: url,
   );
 }
 

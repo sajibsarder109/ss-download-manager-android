@@ -317,6 +317,8 @@ class DownloadItem {
   String fileName;
   int totalBytes; // -1 unknown; includes audioBytes when paired
   String? audioUrl; // paired audio stream to mux in (YouTube adaptive)
+  String? sourceUrl; // original page URL (YouTube) for refreshing 403 URLs
+  int? formatHeight; // chosen video height, to re-match after refresh
   int audioBytes; // expected audio size, 0 unknown/none
   int audioDownloaded = 0;
   int videoBytes; // size of the main (video) stream alone, -1 unknown
@@ -346,6 +348,8 @@ class DownloadItem {
     required this.createdAt,
     this.connections = 4,
     this.audioUrl,
+    this.sourceUrl,
+    this.formatHeight,
     this.audioBytes = 0,
     this.audioDownloaded = 0,
     this.videoBytes = -1,
@@ -381,6 +385,8 @@ class DownloadItem {
     'createdAt': createdAt,
     'connections': connections,
     'audioUrl': audioUrl,
+    'sourceUrl': sourceUrl,
+    'formatHeight': formatHeight,
     'audioBytes': audioBytes,
     'audioDownloaded': audioDownloaded,
     'videoBytes': videoBytes,
@@ -409,6 +415,8 @@ class DownloadItem {
       createdAt: (j['createdAt'] as num?)?.toInt() ?? 0,
       connections: (j['connections'] as num?)?.toInt() ?? 4,
       audioUrl: j['audioUrl'] as String?,
+      sourceUrl: j['sourceUrl'] as String?,
+      formatHeight: (j['formatHeight'] as num?)?.toInt(),
       audioBytes: (j['audioBytes'] as num?)?.toInt() ?? 0,
       audioDownloaded: (j['audioDownloaded'] as num?)?.toInt() ?? 0,
       videoBytes: (j['videoBytes'] as num?)?.toInt() ?? -1,
@@ -545,6 +553,8 @@ class DownloadManager extends ChangeNotifier {
     String? fileName,
     String? audioUrl,
     int? audioBytes,
+    String? sourceUrl,
+    int? formatHeight,
   }) {
     final item = DownloadItem(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
@@ -555,6 +565,8 @@ class DownloadManager extends ChangeNotifier {
       dirPath: saveDir?.path,
       audioUrl: audioUrl,
       audioBytes: audioBytes ?? 0,
+      sourceUrl: sourceUrl,
+      formatHeight: formatHeight,
     );
     items.insert(0, item);
     persist();
@@ -696,8 +708,48 @@ class DownloadManager extends ChangeNotifier {
     return c;
   }
 
+  /// googlevideo URLs carry a per-URL byte budget: after ~24-32 MB they
+  /// start returning HTTP 403 even for sequential range chunks. The fix is
+  /// to re-fetch a FRESH media URL for the same video/format from the
+  /// original page URL and continue from the current position.
+  Future<bool> _refreshYouTubeUrl(
+    DownloadItem item, {
+    bool audio = false,
+  }) async {
+    final source = item.sourceUrl;
+    if (source == null || !isYouTubeUrl(source)) return false;
+    try {
+      final info = await fetchYouTube(source);
+      if (audio) {
+        final matched = matchFormat(info.formats, audioOnly: true);
+        if (matched == null) return false;
+        item.audioUrl = matched.url;
+        if (matched.sizeBytes != null && matched.sizeBytes! > 0) {
+          item.audioBytes = matched.sizeBytes!;
+        }
+      } else {
+        final matched = matchFormat(
+          info.formats,
+          height: item.formatHeight,
+          audioOnly: false,
+        );
+        if (matched == null) return false;
+        item.url = matched.url;
+        if (matched.audioUrl != null) item.audioUrl = matched.audioUrl;
+      }
+      persist();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Probe size / range support / filename. Returns acceptRanges.
-  Future<bool> _probe(DownloadItem item, HttpClient client) async {
+  Future<bool> _probe(
+    DownloadItem item,
+    HttpClient client, {
+    bool retried = false,
+  }) async {
     final req = await client.getUrl(Uri.parse(item.url));
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
     final resp = await req.close();
@@ -719,8 +771,15 @@ class DownloadManager extends ChangeNotifier {
       acceptRanges = (resp.headers.value(HttpHeaders.acceptRangesHeader) ?? '')
           .contains('bytes');
     } else {
+      final code = resp.statusCode;
       await resp.drain<void>().catchError((_) {});
-      throw HttpException('HTTP ${resp.statusCode}');
+      if ((code == 403 || code == 410) &&
+          !retried &&
+          !item.pauseRequested &&
+          await _refreshYouTubeUrl(item)) {
+        return _probe(item, client, retried: true);
+      }
+      throw HttpException('HTTP $code');
     }
     await resp.drain<void>().catchError((_) {});
     // Main stream size is the video alone; totalBytes (UI/progress) also
@@ -921,6 +980,7 @@ class DownloadManager extends ChangeNotifier {
     Segment seg,
   ) async {
     final raf = await _partFile(item).open(mode: FileMode.append);
+    var refreshes = 0;
     try {
       while (true) {
         if (item.pauseRequested) throw const _Paused();
@@ -939,8 +999,18 @@ class DownloadManager extends ChangeNotifier {
         if (resp.statusCode != 206 &&
             !(resp.statusCode == 200 &&
                 (pos == 0 || isGoogleVideoUrl(item.url)))) {
+          final code = resp.statusCode;
           await resp.drain<void>().catchError((_) {});
-          throw HttpException('HTTP ${resp.statusCode}');
+          // Per-URL byte budget exhausted: get a fresh URL, retry same pos.
+          if ((code == 403 || code == 410) &&
+              refreshes < 30 &&
+              !item.pauseRequested &&
+              await _refreshYouTubeUrl(item)) {
+            refreshes++;
+            await Future.delayed(const Duration(milliseconds: 500));
+            continue;
+          }
+          throw HttpException('HTTP $code');
         }
         await raf.setPosition(pos);
         await for (final chunk in resp) {
@@ -979,6 +1049,7 @@ class DownloadManager extends ChangeNotifier {
       // googlevideo/fbcdn 403 open-ended ranges: fetch sequential 8 MB
       // chunks, resuming from the bytes already on disk.
       final raf = await audioPart.open(mode: FileMode.append);
+      var refreshes = 0;
       try {
         while (item.audioDownloaded < item.audioBytes) {
           if (item.pauseRequested) throw const _Paused();
@@ -994,10 +1065,17 @@ class DownloadManager extends ChangeNotifier {
           if (resp.statusCode != 206 &&
               !(resp.statusCode == 200 &&
                   (pos == 0 || isGoogleVideoUrl(item.audioUrl!)))) {
+            final code = resp.statusCode;
             await resp.drain<void>().catchError((_) {});
-            throw HttpException(
-              'Audio download failed (HTTP ${resp.statusCode})',
-            );
+            if ((code == 403 || code == 410) &&
+                refreshes < 30 &&
+                !item.pauseRequested &&
+                await _refreshYouTubeUrl(item, audio: true)) {
+              refreshes++;
+              await Future.delayed(const Duration(milliseconds: 500));
+              continue;
+            }
+            throw HttpException('Audio download failed (HTTP $code)');
           }
           await raf.setPosition(pos);
           await for (final chunk in resp) {
@@ -1791,6 +1869,8 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
         fileName: '$base.${chosen.container}',
         audioUrl: chosen.audioUrl,
         audioBytes: chosen.audioSizeBytes,
+        sourceUrl: info.pageUrl.isEmpty ? null : info.pageUrl,
+        formatHeight: chosen.height,
       );
       if (mounted) Navigator.pop(context);
     } catch (e) {
@@ -2171,6 +2251,8 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
       fileName: '${sanitizeFileName(info.title)}.${chosen.container}',
       audioUrl: chosen.audioUrl,
       audioBytes: chosen.audioSizeBytes,
+      sourceUrl: info.pageUrl.isEmpty ? null : info.pageUrl,
+      formatHeight: chosen.height,
     );
   }
 }
