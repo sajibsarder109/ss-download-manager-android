@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ss_download_manager/main.dart';
 import 'package:ss_download_manager/video_extractor.dart';
@@ -13,6 +15,19 @@ void main() {
       expect(expandBatchPattern('https://x.com/a.zip'), [
         'https://x.com/a.zip',
       ]);
+    });
+    test('sanitizeFileName truncates long Bengali title by bytes', () {
+      // Bengali chars are 3 UTF-8 bytes each; char-count truncation used to
+      // exceed the 255-byte filesystem limit and fail file creation.
+      final longTitle = 'বাংলা ভিডিওর লম্বা শিরোনাম ' * 20;
+      final name = sanitizeFileName('$longTitle.mp4');
+      expect(utf8.encode(name).length, lessThanOrEqualTo(120));
+      expect(name, endsWith('.mp4'));
+      // Title-only form (call sites append the extension afterwards).
+      final stem = sanitizeFileName(longTitle);
+      expect(utf8.encode('$stem.mp4').length, lessThanOrEqualTo(120));
+      expect(sanitizeFileName('a/b:c*.mp4'), 'a_b_c_.mp4');
+      expect(sanitizeFileName('   '), 'download');
     });
     test('categoryForFile', () {
       expect(categoryForFile('movie.mp4'), 'Video');
@@ -71,6 +86,82 @@ void main() {
       expect(info.formats.first.hasAudio, isTrue);
       expect(info.formats.last.audioOnly, isTrue);
     });
+    test('adaptive video-only MP4 is paired with best audio', () {
+      // Current YouTube ANDROID responses: no progressive formats, only
+      // adaptive video-only + audio-only streams.
+      final info = parseYouTubePlayerResponse({
+        'videoDetails': {'title': 'Adaptive Only'},
+        'streamingData': {
+          'adaptiveFormats': [
+            {
+              'url': 'https://rr.example/v1080mp4',
+              'mimeType': 'video/mp4; codecs="avc1.640028"',
+              'height': 1080,
+              'fps': 30,
+              'bitrate': 2500000,
+              'qualityLabel': '1080p',
+              'contentLength': '20000000',
+            },
+            {
+              'url': 'https://rr.example/v1080webm',
+              'mimeType': 'video/webm; codecs="vp9"',
+              'height': 1080,
+              'fps': 30,
+              'bitrate': 2200000,
+              'qualityLabel': '1080p',
+              'contentLength': '18000000',
+            },
+            {
+              'url': 'https://rr.example/v360mp4',
+              'mimeType': 'video/mp4; codecs="avc1.42001E"',
+              'height': 360,
+              'fps': 30,
+              'bitrate': 500000,
+              'qualityLabel': '360p',
+              'contentLength': '5000000',
+            },
+            {
+              'url': 'https://rr.example/audioLow',
+              'mimeType': 'audio/mp4; codecs="mp4a.40.5"',
+              'bitrate': 48000,
+              'contentLength': '1000000',
+            },
+            {
+              'url': 'https://rr.example/audioBest',
+              'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+              'bitrate': 128000,
+              'contentLength': '3000000',
+            },
+            {
+              'url': 'https://rr.example/audioWebm',
+              'mimeType': 'audio/webm; codecs="opus"',
+              'bitrate': 160000,
+              'contentLength': '3500000',
+            },
+          ],
+        },
+      });
+      final videos = info.formats.where((f) => !f.audioOnly).toList();
+      // WEBM 1080p hidden because MP4 1080p exists.
+      expect(videos.length, 2);
+      expect(videos.first.label, '1080p • MP4 • with audio');
+      expect(videos.first.hasAudio, isTrue);
+      expect(videos.first.audioUrl, 'https://rr.example/audioBest');
+      expect(videos.first.audioSizeBytes, 3000000);
+      expect(videos.first.sizeBytes, 23000000);
+      expect(videos.last.label, '360p • MP4 • with audio');
+      // No "no audio" entries remain; audio-only keeps best per container.
+      expect(info.formats.any((f) => f.label.contains('no audio')), isFalse);
+      final audios = info.formats.where((f) => f.audioOnly).toList();
+      expect(audios.length, 2);
+      expect(
+        audios.map((f) => f.url),
+        containsAll([
+          'https://rr.example/audioBest',
+          'https://rr.example/audioWebm',
+        ]),
+      );
+    });
   });
 
   group('Facebook', () {
@@ -90,6 +181,19 @@ void main() {
       );
       expect(isFacebookUrl('https://fb.watch/abc123/'), isTrue);
       expect(isFacebookUrl('https://example.com/videos/1'), isFalse);
+    });
+    test('facebookUrlVariants tries m and mbasic hosts', () {
+      expect(
+        facebookUrlVariants('https://www.facebook.com/share/v/abc/'),
+        [
+          'https://www.facebook.com/share/v/abc/',
+          'https://m.facebook.com/share/v/abc/',
+          'https://mbasic.facebook.com/share/v/abc/',
+        ],
+      );
+      expect(facebookUrlVariants('https://fb.watch/abc/'), [
+        'https://fb.watch/abc/',
+      ]);
     });
     test('parseGenericHtml finds mp4/m3u8', () {
       const html =
