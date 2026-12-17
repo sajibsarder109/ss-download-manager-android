@@ -1,8 +1,11 @@
 /// Video link extraction for SSDM Android.
 ///
-/// YouTube: uses the public InnerTube player API and only formats that carry a
-/// direct `url`. Formats that require signature deciphering (`signatureCipher`)
-/// are skipped on purpose, and DRM/protected content is never touched.
+/// YouTube: uses the public InnerTube player API. The iOS client is tried
+/// first because it returns an HLS manifest whose segments download without
+/// the HTTP 403 byte budget that googlevideo direct URLs hit after ~24 MB;
+/// adaptive direct-`url` formats are the fallback. Formats that require
+/// signature deciphering (`signatureCipher`) are skipped on purpose, and
+/// DRM/protected content is never touched.
 /// Facebook: parses public page HTML for playable URLs (public videos only).
 /// Generic fallback: direct .mp4/.m3u8 links found in a page's HTML.
 ///
@@ -29,6 +32,11 @@ class VideoFormat {
   /// format already contains audio (or is audio-only itself).
   final String? audioUrl;
   final int? audioSizeBytes;
+
+  /// True when [url] (and [audioUrl], if any) is an HLS media playlist
+  /// (.m3u8) whose MPEG-TS segments the engine downloads sequentially and
+  /// muxes into MP4, instead of a direct media file URL.
+  final bool isHls;
   const VideoFormat({
     required this.label,
     required this.url,
@@ -41,6 +49,7 @@ class VideoFormat {
     this.hasAudio = true,
     this.audioUrl,
     this.audioSizeBytes,
+    this.isHls = false,
   });
 }
 
@@ -361,24 +370,160 @@ VideoInfo parseYouTubePlayerResponse(
   );
 }
 
-/// InnerTube clients tried in order. YouTube periodically rejects old client
-/// versions with HTTP 400, so several current clients are kept as fallbacks.
+// ---------------------------------------------------------------------------
+// YouTube HLS (iOS client hlsManifestUrl)
+// ---------------------------------------------------------------------------
+
+/// Parse an HLS attribute list (`BANDWIDTH=123,CODECS="avc1...,mp4a..."`).
+/// Quoted values may contain commas. Pure function (testable).
+Map<String, String> parseHlsAttributes(String s) {
+  final attrs = <String, String>{};
+  for (final m in RegExp(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)').allMatches(s)) {
+    var value = m.group(2)!;
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      value = value.substring(1, value.length - 1);
+    }
+    attrs[m.group(1)!] = value;
+  }
+  return attrs;
+}
+
+String _resolveHlsUrl(String url, String baseUrl) {
+  if (url.startsWith('http://') || url.startsWith('https://')) return url;
+  final base = Uri.tryParse(baseUrl);
+  if (base == null) return url;
+  return base.resolve(url).toString();
+}
+
+/// Parse a YouTube HLS master playlist into quality choices. Only AVC
+/// (avc1) variants are kept because Android MediaMuxer reliably muxes
+/// AVC+AAC TS segments into MP4; VP9/AV1 variants are dropped. Each variant
+/// is paired with the audio rendition playlist of its AUDIO group, and the
+/// best audio rendition is also offered as an audio-only choice. Returns
+/// null when no usable variant exists. Pure function (testable).
+VideoInfo? parseHlsMaster(
+  String master, {
+  required String title,
+  required String pageUrl,
+  String baseUrl = '',
+}) {
+  final lines = master.split('\n').map((l) => l.trim()).toList();
+  // Audio renditions: GROUP-ID -> (playlist URI, quality score). EXT-X-MEDIA
+  // usually has no BANDWIDTH; YouTube group ids are itags ("233"/"234"),
+  // where the higher id is the higher-bitrate rendition.
+  final audioByGroup = <String, ({String uri, int score})>{};
+  for (final line in lines) {
+    if (!line.startsWith('#EXT-X-MEDIA:')) continue;
+    final attrs = parseHlsAttributes(line.substring('#EXT-X-MEDIA:'.length));
+    if (attrs['TYPE'] != 'AUDIO') continue;
+    final group = attrs['GROUP-ID'];
+    final uri = attrs['URI'];
+    if (group == null || uri == null || uri.isEmpty) continue;
+    final score =
+        int.tryParse(attrs['BANDWIDTH'] ?? '') ?? int.tryParse(group) ?? 0;
+    final existing = audioByGroup[group];
+    if (existing == null || score > existing.score) {
+      audioByGroup[group] = (uri: _resolveHlsUrl(uri, baseUrl), score: score);
+    }
+  }
+
+  // Variants, deduped by height keeping the highest bandwidth.
+  final byHeight = <int, VideoFormat>{};
+  for (var i = 0; i < lines.length; i++) {
+    final line = lines[i];
+    if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+    final attrs = parseHlsAttributes(
+      line.substring('#EXT-X-STREAM-INF:'.length),
+    );
+    // Variant playlist URL is the next non-empty, non-tag line.
+    String? variantUrl;
+    for (var j = i + 1; j < lines.length; j++) {
+      if (lines[j].isEmpty) continue;
+      if (!lines[j].startsWith('#')) variantUrl = lines[j];
+      break;
+    }
+    if (variantUrl == null) continue;
+    final codecs = attrs['CODECS'] ?? '';
+    if (!codecs.contains('avc1')) continue; // VP9/AV1 cannot mux to MP4
+    final res = RegExp(r'(\d+)x(\d+)').firstMatch(attrs['RESOLUTION'] ?? '');
+    final height = res == null ? null : int.tryParse(res.group(2)!);
+    if (height == null) continue;
+    final bandwidth = int.tryParse(attrs['BANDWIDTH'] ?? '');
+    final fps = double.tryParse(attrs['FRAME-RATE'] ?? '')?.round();
+    final audioUri = audioByGroup[attrs['AUDIO']]?.uri;
+    final format = VideoFormat(
+      label: audioUri != null
+          ? '${height}p • MP4 • with audio'
+          : '${height}p • MP4 • no audio',
+      url: _resolveHlsUrl(variantUrl, baseUrl),
+      height: height,
+      fps: fps,
+      bitrate: bandwidth,
+      container: 'mp4',
+      hasAudio: audioUri != null,
+      audioUrl: audioUri,
+      isHls: true,
+    );
+    final existing = byHeight[height];
+    if (existing == null || (bandwidth ?? 0) > (existing.bitrate ?? 0)) {
+      byHeight[height] = format;
+    }
+  }
+  if (byHeight.isEmpty) return null;
+
+  final formats = byHeight.values.toList()
+    ..sort((a, b) => (b.height ?? 0).compareTo(a.height ?? 0));
+  // Audio-only choice from the best audio rendition.
+  if (audioByGroup.isNotEmpty) {
+    final best = audioByGroup.values.reduce(
+      (a, b) => b.score > a.score ? b : a,
+    );
+    formats.add(
+      VideoFormat(
+        label: 'Audio only • M4A',
+        url: best.uri,
+        container: 'm4a',
+        audioOnly: true,
+        isHls: true,
+      ),
+    );
+  }
+  return VideoInfo(
+    title: title.isEmpty ? 'YouTube video' : title,
+    source: 'YouTube',
+    formats: formats,
+    pageUrl: pageUrl,
+  );
+}
+
+/// Parse an HLS media playlist into segment URLs (in order) and the total
+/// duration in seconds (sum of #EXTINF). Relative segment URLs are resolved
+/// against [baseUrl]. Pure function (testable).
+({List<String> urls, double durationSeconds}) parseHlsSegments(
+  String playlist, {
+  String baseUrl = '',
+}) {
+  final urls = <String>[];
+  var duration = 0.0;
+  for (final raw in playlist.split('\n')) {
+    final line = raw.trim();
+    if (line.isEmpty) continue;
+    if (line.startsWith('#EXTINF:')) {
+      final value = line.substring('#EXTINF:'.length).split(',').first;
+      duration += double.tryParse(value) ?? 0;
+    } else if (!line.startsWith('#')) {
+      urls.add(_resolveHlsUrl(line, baseUrl));
+    }
+  }
+  return (urls: urls, durationSeconds: duration);
+}
+
+/// InnerTube clients tried in order: IOS first (it returns an HLS manifest
+/// whose segments avoid the googlevideo direct-URL 403 byte budget), then
+/// ANDROID / ANDROID_VR adaptive formats as fallback. YouTube periodically
+/// rejects old client versions with HTTP 400, so several current clients
+/// are kept.
 const _youTubeClients = <Map<String, Object>>[
-  {
-    'name': '3',
-    'userAgent':
-        'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
-    'client': {
-      'clientName': 'ANDROID',
-      'clientVersion': '20.10.38',
-      'androidSdkVersion': 35,
-      'osName': 'Android',
-      'osVersion': '15',
-      'platform': 'MOBILE',
-      'hl': 'en',
-      'gl': 'US',
-    },
-  },
   {
     'name': '5',
     'userAgent':
@@ -390,6 +535,21 @@ const _youTubeClients = <Map<String, Object>>[
       'deviceModel': 'iPhone16,2',
       'osName': 'iOS',
       'osVersion': '18.3.2.22D82',
+      'platform': 'MOBILE',
+      'hl': 'en',
+      'gl': 'US',
+    },
+  },
+  {
+    'name': '3',
+    'userAgent':
+        'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
+    'client': {
+      'clientName': 'ANDROID',
+      'clientVersion': '20.10.38',
+      'androidSdkVersion': 35,
+      'osName': 'Android',
+      'osVersion': '15',
       'platform': 'MOBILE',
       'hl': 'en',
       'gl': 'US',
@@ -456,19 +616,66 @@ Future<VideoInfo> fetchYouTube(String url) async {
         continue; // try the next client
       }
       final json = jsonDecode(body) as Map<String, dynamic>;
+      // Prefer HLS (iOS client): its segments download without the
+      // googlevideo direct-URL HTTP 403 byte budget (~24 MB). Any HLS
+      // failure falls through to the adaptive formats of this response.
+      final streaming = json['streamingData'] as Map<String, dynamic>?;
+      final hlsUrl = streaming?['hlsManifestUrl'] as String?;
+      if (hlsUrl != null && hlsUrl.isNotEmpty) {
+        try {
+          final master = await _fetchHlsMaster(hlsUrl);
+          final details = json['videoDetails'] as Map<String, dynamic>?;
+          final info = parseHlsMaster(
+            master,
+            title: (details?['title'] as String?)?.trim() ?? '',
+            pageUrl: url,
+            baseUrl: hlsUrl,
+          );
+          if (info != null) return info;
+        } catch (_) {
+          // Fall through to adaptive formats below.
+        }
+      }
       return parseYouTubePlayerResponse(json, pageUrl: url);
-    } on VideoExtractException {
-      rethrow; // playability/protected errors are final, not client issues
+    } on VideoExtractException catch (e) {
+      // One client may be login-walled while another works (e.g. IOS
+      // LOGIN_REQUIRED, ANDROID fine), so try the next client and only
+      // surface the error when every client has failed.
+      lastError = e;
     } catch (e) {
       lastError = e;
     } finally {
       client.close(force: true);
     }
   }
+  if (lastError is VideoExtractException) throw lastError;
   throw VideoExtractException(
     'YouTube request failed ($lastError). '
     'Please check your connection and try again.',
   );
+}
+
+/// Fetch an HLS master playlist with the iOS YouTube user agent (the client
+/// the manifest was issued for).
+Future<String> _fetchHlsMaster(String url) async {
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 20)
+    ..userAgent =
+        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 '
+        'like Mac OS X;)';
+  try {
+    final req = await client.getUrl(Uri.parse(url));
+    final resp = await req.close();
+    if (resp.statusCode != 200) {
+      await resp.drain<void>().catchError((_) {});
+      throw VideoExtractException(
+        'HLS manifest request failed (HTTP ${resp.statusCode}).',
+      );
+    }
+    return await resp.transform(utf8.decoder).join();
+  } finally {
+    client.close(force: true);
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -322,6 +322,9 @@ class DownloadItem {
   int audioBytes; // expected audio size, 0 unknown/none
   int audioDownloaded = 0;
   int videoBytes; // size of the main (video) stream alone, -1 unknown
+  bool isHls; // url/audioUrl are HLS playlists; download TS segments
+  int hlsSegDone; // HLS video (or audio-only) segments already on disk
+  int hlsAudioSegDone; // HLS paired-audio segments already on disk
   List<Segment> segments;
   DlStatus status;
   String? error;
@@ -353,6 +356,9 @@ class DownloadItem {
     this.audioBytes = 0,
     this.audioDownloaded = 0,
     this.videoBytes = -1,
+    this.isHls = false,
+    this.hlsSegDone = 0,
+    this.hlsAudioSegDone = 0,
   }) : segments = segments ?? [];
 
   int get downloadedBytes =>
@@ -390,6 +396,9 @@ class DownloadItem {
     'audioBytes': audioBytes,
     'audioDownloaded': audioDownloaded,
     'videoBytes': videoBytes,
+    'isHls': isHls,
+    'hlsSegDone': hlsSegDone,
+    'hlsAudioSegDone': hlsAudioSegDone,
   };
 
   factory DownloadItem.fromJson(Map<String, dynamic> j) {
@@ -420,6 +429,9 @@ class DownloadItem {
       audioBytes: (j['audioBytes'] as num?)?.toInt() ?? 0,
       audioDownloaded: (j['audioDownloaded'] as num?)?.toInt() ?? 0,
       videoBytes: (j['videoBytes'] as num?)?.toInt() ?? -1,
+      isHls: j['isHls'] as bool? ?? false,
+      hlsSegDone: (j['hlsSegDone'] as num?)?.toInt() ?? 0,
+      hlsAudioSegDone: (j['hlsAudioSegDone'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -555,6 +567,7 @@ class DownloadManager extends ChangeNotifier {
     int? audioBytes,
     String? sourceUrl,
     int? formatHeight,
+    bool isHls = false,
   }) {
     final item = DownloadItem(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
@@ -567,6 +580,7 @@ class DownloadManager extends ChangeNotifier {
       audioBytes: audioBytes ?? 0,
       sourceUrl: sourceUrl,
       formatHeight: formatHeight,
+      isHls: isHls,
     );
     items.insert(0, item);
     persist();
@@ -656,12 +670,16 @@ class DownloadManager extends ChangeNotifier {
     item.totalBytes = -1;
     item.videoBytes = -1;
     item.audioDownloaded = 0;
+    item.hlsSegDone = 0;
+    item.hlsAudioSegDone = 0;
     item.savePath = null;
     resume(item);
   }
 
   Future<void> delete(DownloadItem item, {bool deleteFile = false}) async {
     pause(item);
+    item.hlsSegDone = 0;
+    item.hlsAudioSegDone = 0;
     items.remove(item);
     final part = _partFile(item);
     if (await part.exists()) await part.delete();
@@ -699,9 +717,13 @@ class DownloadManager extends ChangeNotifier {
     final host = Uri.tryParse(item.url)?.host.toLowerCase() ?? '';
     final c = HttpClient()
       ..connectionTimeout = const Duration(seconds: 30)
-      // googlevideo URLs are issued for the YouTube Android client; matching
-      // its user agent avoids 403s on the media requests.
-      ..userAgent = host.contains('googlevideo.com')
+      // googlevideo URLs are issued for a YouTube client; matching its user
+      // agent avoids 403s on the media requests. HLS playlists/segments come
+      // from the iOS client, direct URLs from the Android client.
+      ..userAgent = item.isHls
+          ? 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 '
+                'like Mac OS X;)'
+          : host.contains('googlevideo.com')
           ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
           : 'SSDM/1.0 (Android)';
     item.activeClient = c;
@@ -720,12 +742,18 @@ class DownloadManager extends ChangeNotifier {
     if (source == null || !isYouTubeUrl(source)) return false;
     try {
       final info = await fetchYouTube(source);
-      if (audio) {
+      if (audio || (item.isHls && item.formatHeight == null)) {
+        // Paired-audio refresh, or an audio-only HLS item (its main stream
+        // is the audio playlist, matched as the best audio format).
         final matched = matchFormat(info.formats, audioOnly: true);
         if (matched == null) return false;
-        item.audioUrl = matched.url;
-        if (matched.sizeBytes != null && matched.sizeBytes! > 0) {
-          item.audioBytes = matched.sizeBytes!;
+        if (audio) {
+          item.audioUrl = matched.url;
+          if (matched.sizeBytes != null && matched.sizeBytes! > 0) {
+            item.audioBytes = matched.sizeBytes!;
+          }
+        } else {
+          item.url = matched.url;
         }
       } else {
         final matched = matchFormat(
@@ -798,6 +826,10 @@ class DownloadManager extends ChangeNotifier {
     notifyListeners();
     final client = _newClient(item);
     try {
+      if (item.isHls) {
+        await _runHls(item, client);
+        return;
+      }
       var acceptRanges = item.segments.isNotEmpty;
       if (item.segments.isEmpty) {
         acceptRanges = await _probe(item, client);
@@ -844,30 +876,7 @@ class DownloadManager extends ChangeNotifier {
       if (item.audioUrl != null) {
         await _downloadAudio(item, client);
         if (item.pauseRequested) throw const _Paused();
-        final audioPart = _audioPartFile(item);
-        var muxed = false;
-        try {
-          muxed =
-              await systemChannel.invokeMethod<bool>('muxMp4', {
-                'video': part.path,
-                'audio': audioPart.path,
-                'output': finalPath,
-              }) ??
-              false;
-        } catch (_) {
-          muxed = false;
-        }
-        if (muxed) {
-          if (await part.exists()) await part.delete();
-          if (await audioPart.exists()) await audioPart.delete();
-        } else {
-          // Never lose the download: keep the video-only file and say so.
-          final out = File(finalPath);
-          if (await out.exists()) await out.delete();
-          await part.rename(finalPath);
-          if (await audioPart.exists()) await audioPart.delete();
-          item.error = 'Audio merge failed; saved video only';
-        }
+        await _muxOrKeepVideo(item, part, finalPath);
       } else {
         await part.rename(finalPath);
       }
@@ -893,6 +902,320 @@ class DownloadManager extends ChangeNotifier {
       notifyListeners();
       _pump();
     }
+  }
+
+  /// Mux part (video) + '<part>.audio' into [finalPath] via the platform
+  /// MediaMuxer (streams samples, never loads the file in memory — safe for
+  /// multi-GB downloads). On mux failure, keep the video-only file.
+  Future<void> _muxOrKeepVideo(
+    DownloadItem item,
+    File part,
+    String finalPath,
+  ) async {
+    final audioPart = _audioPartFile(item);
+    var muxed = false;
+    try {
+      muxed =
+          await systemChannel.invokeMethod<bool>('muxMp4', {
+            'video': part.path,
+            'audio': audioPart.path,
+            'output': finalPath,
+          }) ??
+          false;
+    } catch (_) {
+      muxed = false;
+    }
+    if (muxed) {
+      if (await part.exists()) await part.delete();
+      if (await audioPart.exists()) await audioPart.delete();
+    } else {
+      // Never lose the download: keep the video-only file and say so.
+      final out = File(finalPath);
+      if (await out.exists()) await out.delete();
+      await part.rename(finalPath);
+      if (await audioPart.exists()) await audioPart.delete();
+      item.error = 'Audio merge failed; saved video only';
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // HLS downloads (YouTube iOS manifest)
+  //
+  // googlevideo direct URLs 403 after a ~24-32 MB per-URL byte budget no
+  // matter the range method, and URL refresh proved unreliable on some
+  // networks. HLS variant/audio playlists instead serve many small MPEG-TS
+  // segments (verified 49 MB with no 403), so multi-GB videos are just many
+  // segments: streamed appends (never whole segment/file in memory beyond
+  // stream chunks), counters persisted per segment, playlist refresh on
+  // 403/410 with backoff and NO low cap that could stop a 5-6 GB download,
+  // and up to 10 attempts per segment with exponential backoff. All byte
+  // counters are Dart 64-bit ints, so progress/total estimates cannot
+  // overflow at these sizes.
+  // -------------------------------------------------------------------------
+
+  Future<void> _runHls(DownloadItem item, HttpClient client) async {
+    final part = _partFile(item);
+    if (!await part.exists()) {
+      await part.create(recursive: true);
+      item.hlsSegDone = 0;
+      item.segments = [];
+    }
+    final audioPart = _audioPartFile(item);
+    if (!await audioPart.exists()) {
+      item.hlsAudioSegDone = 0;
+      item.audioDownloaded = 0;
+    }
+    // Audio-only HLS: no paired audio and no chosen height; the main
+    // playlist is the audio rendition, saved under the .m4a name.
+    final audioOnly = item.audioUrl == null && item.formatHeight == null;
+    persist();
+
+    await _downloadHlsStream(item, client, audioStream: false);
+    if (item.pauseRequested) throw const _Paused();
+    item.videoBytes = item.segments.fold(0, (a, s) => a + s.downloaded);
+
+    final finalPath = await _uniqueFinalPath(item.fileName, item.dirPath);
+    if (!audioOnly && item.audioUrl != null) {
+      await _downloadHlsStream(item, client, audioStream: true);
+      if (item.pauseRequested) throw const _Paused();
+      item.audioBytes = item.audioDownloaded;
+      await _muxOrKeepVideo(item, part, finalPath);
+    } else {
+      // No paired audio (or audio-only): the concatenated TS is the file.
+      await part.rename(finalPath);
+    }
+    // Final totals are the actual bytes, so progress lands exactly on 100%.
+    item.totalBytes = item.downloadedBytes;
+    item.savePath = finalPath;
+    item.status = DlStatus.completed;
+    item.speedBps = 0;
+    onItemCompleted?.call(item);
+  }
+
+  /// Fetch and parse an HLS media playlist. On 403/410 the playlist URL is
+  /// refreshed from the source page and retried with backoff, without a low
+  /// cap (a multi-GB download may outlive many playlist URLs); other errors
+  /// retry up to 10 times with exponential backoff.
+  Future<List<String>> _fetchHlsPlaylist(
+    DownloadItem item,
+    HttpClient client, {
+    required bool audioStream,
+  }) async {
+    var failures = 0;
+    while (true) {
+      if (item.pauseRequested) throw const _Paused();
+      final playlistUrl = audioStream ? item.audioUrl! : item.url;
+      try {
+        final req = await client.getUrl(Uri.parse(playlistUrl));
+        final resp = await req.close();
+        if (resp.statusCode != 200) {
+          final code = resp.statusCode;
+          await resp.drain<void>().catchError((_) {});
+          throw HttpException('HTTP $code');
+        }
+        final body = await resp.transform(utf8.decoder).join();
+        final segments = parseHlsSegments(body, baseUrl: playlistUrl).urls;
+        if (segments.isEmpty) {
+          throw const HttpException('HLS playlist has no segments');
+        }
+        return segments;
+      } on _Paused {
+        rethrow;
+      } catch (e) {
+        if (item.pauseRequested) throw const _Paused();
+        final code = e is HttpException
+            ? int.tryParse(e.message.replaceAll('HTTP ', ''))
+            : null;
+        if (code == 403 || code == 410) {
+          // Expired playlist: refresh and retry, backoff capped at 30 s.
+          // Deliberately no small attempt cap — see section comment.
+          failures++;
+          final backoffMs = min(30000, 500 << min(failures, 6));
+          await Future.delayed(Duration(milliseconds: backoffMs));
+          if (item.pauseRequested) throw const _Paused();
+          if (!await _refreshYouTubeUrl(item, audio: audioStream)) {
+            if (failures >= 10) rethrow;
+          }
+          continue;
+        }
+        failures++;
+        if (failures >= 10) rethrow;
+        final backoffMs = min(30000, 500 << min(failures, 6));
+        await Future.delayed(Duration(milliseconds: backoffMs));
+      }
+    }
+  }
+
+  /// Download one HLS stream (video, paired audio, or audio-only main
+  /// stream) segment by segment, appending to its part file. Resumes by
+  /// segment index: segments before the persisted counter are skipped.
+  Future<void> _downloadHlsStream(
+    DownloadItem item,
+    HttpClient client, {
+    required bool audioStream,
+  }) async {
+    final file = audioStream ? _audioPartFile(item) : _partFile(item);
+    var segUrls = await _fetchHlsPlaylist(
+      item,
+      client,
+      audioStream: audioStream,
+    );
+
+    int doneCount() => audioStream ? item.hlsAudioSegDone : item.hlsSegDone;
+    void setDoneCount(int v) {
+      if (audioStream) {
+        item.hlsAudioSegDone = v;
+      } else {
+        item.hlsSegDone = v;
+      }
+    }
+
+    int streamBytes() => audioStream
+        ? item.audioDownloaded
+        : item.segments.fold(0, (a, s) => a + s.downloaded);
+    void setStreamBytes(int v) {
+      if (audioStream) {
+        item.audioDownloaded = v;
+      } else {
+        // Single pseudo-segment tracks main-stream bytes for
+        // downloadedBytes/progress/speed; end is effectively unbounded.
+        if (item.segments.isEmpty) {
+          item.segments = [Segment(0, 1 << 60, v)];
+        } else {
+          item.segments.first.downloaded = v;
+        }
+      }
+    }
+
+    // Reconcile persisted counters with what is actually on disk.
+    var onDisk = await file.exists() ? await file.length() : 0;
+    if (doneCount() == 0 && onDisk > 0) {
+      // No completed segment recorded: partial garbage, start clean.
+      await file.writeAsBytes(const [], flush: true);
+      onDisk = 0;
+      setStreamBytes(0);
+    } else if (doneCount() > 0 && onDisk == 0) {
+      setDoneCount(0);
+      setStreamBytes(0);
+    } else {
+      setStreamBytes(onDisk);
+    }
+    if (doneCount() > segUrls.length) {
+      // Playlist shrank vs recorded progress; cannot trust the part file.
+      setDoneCount(0);
+      setStreamBytes(0);
+      await file.writeAsBytes(const [], flush: true);
+      onDisk = 0;
+    }
+    persist();
+
+    void updateEstimate() {
+      final done = doneCount();
+      final bytes = streamBytes();
+      if (done <= 0 || bytes <= 0) return;
+      final avgSegBytes = bytes / done;
+      final estStreamTotal =
+          bytes + ((segUrls.length - done) * avgSegBytes).round();
+      if (audioStream) {
+        item.audioBytes = estStreamTotal;
+        if (item.videoBytes > 0) {
+          item.totalBytes = item.videoBytes + estStreamTotal;
+        }
+      } else {
+        item.videoBytes = estStreamTotal;
+        item.totalBytes = estStreamTotal + item.audioBytes;
+      }
+    }
+
+    updateEstimate();
+    var refreshes = 0;
+    while (doneCount() < segUrls.length) {
+      if (item.pauseRequested) throw const _Paused();
+      final index = doneCount();
+      final lengthBefore = await file.length();
+      final bytesBefore = streamBytes();
+      var attempts = 0;
+      while (true) {
+        attempts++;
+        try {
+          final req = await client.getUrl(Uri.parse(segUrls[index]));
+          final resp = await req.close();
+          if (resp.statusCode != 200) {
+            final code = resp.statusCode;
+            await resp.drain<void>().catchError((_) {});
+            throw HttpException('HTTP $code');
+          }
+          // Stream-append: only stream chunks are ever in memory.
+          final sink = file.openWrite(mode: FileMode.append);
+          try {
+            await for (final chunk in resp) {
+              if (item.pauseRequested) throw const _Paused();
+              await limiter.acquire(chunk.length);
+              if (item.pauseRequested) throw const _Paused();
+              sink.add(chunk);
+              setStreamBytes(streamBytes() + chunk.length);
+            }
+            await sink.flush();
+          } finally {
+            await sink.close();
+          }
+          break; // segment complete
+        } catch (e) {
+          // Roll back any partial segment bytes so resume stays exact.
+          setStreamBytes(bytesBefore);
+          final raf = await file.open(mode: FileMode.append);
+          try {
+            await raf.truncate(lengthBefore);
+          } finally {
+            await raf.close();
+          }
+          if (e is _Paused || item.pauseRequested) throw const _Paused();
+          final code = e is HttpException
+              ? int.tryParse(e.message.replaceAll('HTTP ', ''))
+              : null;
+          if (code == 403 || code == 410) {
+            // Segment/playlist URL expired: refresh the playlist and
+            // continue at the same index. No low cap (multi-GB safe),
+            // backoff capped at 30 s.
+            refreshes++;
+            final backoffMs = min(30000, 500 << min(refreshes, 6));
+            await Future.delayed(Duration(milliseconds: backoffMs));
+            if (item.pauseRequested) throw const _Paused();
+            if (await _refreshYouTubeUrl(item, audio: audioStream)) {
+              segUrls = await _fetchHlsPlaylist(
+                item,
+                client,
+                audioStream: audioStream,
+              );
+              if (index >= segUrls.length) {
+                throw const HttpException(
+                  'HLS playlist changed during download',
+                );
+              }
+              attempts = 0; // fresh URLs get a fresh attempt budget
+              continue;
+            }
+            if (attempts >= 10) rethrow;
+            continue;
+          }
+          if (attempts >= 10) rethrow;
+          // Exponential backoff: 0.5s, 1s, 2s, ... capped at 30 s.
+          final backoffMs = min(30000, 500 << min(attempts, 6));
+          await Future.delayed(Duration(milliseconds: backoffMs));
+          if (item.pauseRequested) throw const _Paused();
+        }
+      }
+      setDoneCount(index + 1);
+      updateEstimate();
+      persist(); // per segment: resume survives app kill / pause
+    }
+    // Stream finished: record its actual size.
+    if (audioStream) {
+      item.audioBytes = streamBytes();
+    } else {
+      item.videoBytes = streamBytes();
+    }
+    persist();
   }
 
   void _buildSegments(DownloadItem item, bool acceptRanges) {
@@ -1871,6 +2194,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
         audioBytes: chosen.audioSizeBytes,
         sourceUrl: info.pageUrl.isEmpty ? null : info.pageUrl,
         formatHeight: chosen.height,
+        isHls: chosen.isHls,
       );
       if (mounted) Navigator.pop(context);
     } catch (e) {
@@ -2253,6 +2577,7 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
       audioBytes: chosen.audioSizeBytes,
       sourceUrl: info.pageUrl.isEmpty ? null : info.pageUrl,
       formatHeight: chosen.height,
+      isHls: chosen.isHls,
     );
   }
 }
