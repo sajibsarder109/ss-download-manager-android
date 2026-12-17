@@ -183,14 +183,11 @@ void main() {
       expect(isFacebookUrl('https://example.com/videos/1'), isFalse);
     });
     test('facebookUrlVariants tries m and mbasic hosts', () {
-      expect(
-        facebookUrlVariants('https://www.facebook.com/share/v/abc/'),
-        [
-          'https://www.facebook.com/share/v/abc/',
-          'https://m.facebook.com/share/v/abc/',
-          'https://mbasic.facebook.com/share/v/abc/',
-        ],
-      );
+      expect(facebookUrlVariants('https://www.facebook.com/share/v/abc/'), [
+        'https://www.facebook.com/share/v/abc/',
+        'https://m.facebook.com/share/v/abc/',
+        'https://mbasic.facebook.com/share/v/abc/',
+      ]);
       expect(facebookUrlVariants('https://fb.watch/abc/'), [
         'https://fb.watch/abc/',
       ]);
@@ -208,10 +205,7 @@ void main() {
         ),
         isTrue,
       );
-      expect(
-        needsSequentialChunks('https://example.com/file.zip'),
-        isFalse,
-      );
+      expect(needsSequentialChunks('https://example.com/file.zip'), isFalse);
       expect(needsSequentialChunks('not a url'), isFalse);
     });
     test('chunkUrlFor uses query range for googlevideo only', () {
@@ -255,10 +249,7 @@ void main() {
       );
       // Missing height falls back to closest (480 -> 360 is 120 away,
       // 720 is 240 away).
-      expect(
-        matchFormat(formats, height: 480, audioOnly: false)?.height,
-        360,
-      );
+      expect(matchFormat(formats, height: 480, audioOnly: false)?.height, 360);
       // Audio pick is highest bitrate, ignores video formats.
       expect(
         matchFormat(formats, audioOnly: true)?.url,
@@ -267,6 +258,83 @@ void main() {
       // No qualifying format -> null.
       expect(matchFormat([a(64)], height: 720, audioOnly: false), isNull);
       expect(matchFormat([v(720)], audioOnly: true), isNull);
+    });
+    test('parseHlsMaster keeps avc1, dedupes height, maps audio', () {
+      const master = '''
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="233",NAME="Default",DEFAULT=YES,URI="https://gv.example/audio233.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES,URI="https://gv.example/audio234.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",URI="https://gv.example/subs.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS="avc1.4d401f,mp4a.40.2",RESOLUTION=640x360,FRAME-RATE=30,AUDIO="233"
+https://gv.example/v360.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=30,AUDIO="234"
+https://gv.example/v1080.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,CODECS="vp09.00.40.08,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=30,AUDIO="234"
+https://gv.example/v1080vp9.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,CODECS="avc1.64001f,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=30,AUDIO="234"
+https://gv.example/v1080low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS="avc1.4d401f,mp4a.40.2",RESOLUTION=1280x720,AUDIO="234"
+https://gv.example/v720.m3u8
+''';
+      final info = parseHlsMaster(
+        master,
+        title: 'HLS Video',
+        pageUrl: 'https://youtu.be/abc123XYZ_-',
+      );
+      expect(info, isNotNull);
+      expect(info!.title, 'HLS Video');
+      expect(info.pageUrl, 'https://youtu.be/abc123XYZ_-');
+      final videos = info.formats.where((f) => !f.audioOnly).toList();
+      // vp09 1080p dropped; duplicate avc1 1080p keeps highest bandwidth.
+      expect(videos.map((f) => f.height), [1080, 720, 360]);
+      expect(videos.first.url, 'https://gv.example/v1080.m3u8');
+      expect(videos.first.bitrate, 2500000);
+      expect(videos.first.label, '1080p • MP4 • with audio');
+      expect(videos.first.isHls, isTrue);
+      expect(videos.first.hasAudio, isTrue);
+      expect(videos.first.audioUrl, 'https://gv.example/audio234.m3u8');
+      expect(videos.last.audioUrl, 'https://gv.example/audio233.m3u8');
+      expect(videos.first.sizeBytes, isNull);
+      // Audio-only appended from the best (highest group id) rendition.
+      final audio = info.formats.last;
+      expect(audio.audioOnly, isTrue);
+      expect(audio.isHls, isTrue);
+      expect(audio.label, 'Audio only • M4A');
+      expect(audio.url, 'https://gv.example/audio234.m3u8');
+      // No avc1 variants -> null (caller falls back to adaptive).
+      expect(
+        parseHlsMaster(
+          '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="vp09.00.10.08",'
+          'RESOLUTION=640x360\nhttps://gv.example/v.m3u8\n',
+          title: 'x',
+          pageUrl: '',
+        ),
+        isNull,
+      );
+    });
+    test('parseHlsSegments urls + duration, relative resolved', () {
+      const playlist = '''
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:5
+#EXTINF:5.005,
+https://gv.example/seg0.ts
+#EXTINF:4.995,
+seg1.ts
+#EXTINF:2.500,
+https://gv.example/seg2.ts
+#EXT-X-ENDLIST
+''';
+      final parsed = parseHlsSegments(
+        playlist,
+        baseUrl: 'https://gv.example/plist/index.m3u8',
+      );
+      expect(parsed.urls, [
+        'https://gv.example/seg0.ts',
+        'https://gv.example/plist/seg1.ts',
+        'https://gv.example/seg2.ts',
+      ]);
+      expect(parsed.durationSeconds, closeTo(12.5, 0.001));
     });
     test('parseGenericHtml finds mp4/m3u8', () {
       const html =
