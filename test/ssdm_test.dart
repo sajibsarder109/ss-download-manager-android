@@ -540,6 +540,69 @@ https://gv.example/seg2.ts
       expect(chooseFinalBytes(actualBytes: 900, knownBytes: 890), 900);
       expect(chooseFinalBytes(actualBytes: 0, knownBytes: 890), 890);
     });
+    test('parseMuxResult requires audio samples and track', () {
+      final ok = parseMuxResult({
+        'success': true,
+        'videoSamples': 100,
+        'audioSamples': 200,
+        'hasAudioTrack': true,
+        'error': null,
+      });
+      expect(ok.hasAudio, isTrue);
+      final silent = parseMuxResult({
+        'success': true,
+        'videoSamples': 100,
+        'audioSamples': 0,
+        'hasAudioTrack': false,
+        'error': 'Muxed file has no audio track',
+      });
+      expect(silent.hasAudio, isFalse);
+      expect(parseMuxResult(true).hasAudio, isFalse); // unverified legacy
+      expect(parseMuxResult(null).success, isFalse);
+      expect(muxFailureMessage('boom'), contains('resume'));
+      expect(muxFailureMessage(null), contains('অডিও'));
+    });
+    test('hlsCountersNeedReset only when counters claim done over empty', () {
+      expect(hlsCountersNeedReset(doneCount: 10, onDiskBytes: 0), isTrue);
+      expect(hlsCountersNeedReset(doneCount: 10, onDiskBytes: 5), isFalse);
+      expect(hlsCountersNeedReset(doneCount: 0, onDiskBytes: 0), isFalse);
+    });
+    test('hls segment names and base count reconciliation', () {
+      expect(hlsSegmentFileName(7), 'seg_7');
+      expect(hlsSegmentIndex('seg_7'), 7);
+      expect(hlsSegmentIndex('seg_7.tmp'), isNull);
+      expect(hlsSegmentIndex('other'), isNull);
+      // Legacy prefix only.
+      expect(
+        hlsBaseSegmentCount(doneCount: 100, segFileCount: 0, partBytes: 999),
+        100,
+      );
+      // Legacy prefix + parallel segment files.
+      expect(
+        hlsBaseSegmentCount(doneCount: 150, segFileCount: 50, partBytes: 999),
+        100,
+      );
+      // Fresh parallel download: part empty, nothing trusted as prefix.
+      expect(
+        hlsBaseSegmentCount(doneCount: 50, segFileCount: 50, partBytes: 0),
+        0,
+      );
+      // Counters over missing part: re-fetch everything.
+      expect(
+        hlsBaseSegmentCount(doneCount: 100, segFileCount: 0, partBytes: 0),
+        0,
+      );
+    });
+    test('phase persists for merging status', () {
+      final item = DownloadItem(
+        id: 'y',
+        url: 'https://example.com/v.mp4',
+        fileName: 'v.mp4',
+        createdAt: 0,
+        phase: 'merging',
+      );
+      expect(DownloadItem.fromJson(item.toJson()).phase, 'merging');
+    });
     test('completed item reports finalBytes as downloaded', () {
       final item = DownloadItem(
         id: 'x',
