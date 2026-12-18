@@ -123,22 +123,35 @@ class MainActivity : FlutterActivity() {
                         val audio = call.argument<String>("audio")
                         val output = call.argument<String>("output")
                         if (video == null || audio == null || output == null) {
-                            result.success(false)
+                            result.success(
+                                mapOf(
+                                    "success" to false,
+                                    "videoSamples" to 0,
+                                    "audioSamples" to 0,
+                                    "hasAudioTrack" to false,
+                                    "error" to "Missing mux arguments"
+                                )
+                            )
                         } else {
                             // Muxing is file I/O + sample copying: keep it
                             // off the UI thread, answer back on it.
                             Thread {
-                                val ok = try {
+                                val outcome: Map<String, Any?> = try {
                                     muxMp4(video, audio, output)
-                                    true
                                 } catch (e: Exception) {
                                     try {
                                         File(output).delete()
                                     } catch (_: Exception) {
                                     }
-                                    false
+                                    mapOf(
+                                        "success" to false,
+                                        "videoSamples" to 0,
+                                        "audioSamples" to 0,
+                                        "hasAudioTrack" to false,
+                                        "error" to (e.message ?: e.javaClass.simpleName)
+                                    )
                                 }
-                                runOnUiThread { result.success(ok) }
+                                runOnUiThread { result.success(outcome) }
                             }.start()
                         }
                     }
@@ -149,26 +162,52 @@ class MainActivity : FlutterActivity() {
 
     /**
      * Mux the video track of [videoPath] and the audio track of [audioPath]
-     * into a single MP4 at [outputPath] (YouTube adaptive streams are
-     * separate video-only + audio-only files). Throws on any failure; the
-     * caller deletes the partial output and falls back to video-only.
+     * into a single MP4 at [outputPath]. Inputs may be MPEG-TS (HLS parts)
+     * or MP4/M4A (adaptive parts). Returns a detailed result map; throws
+     * with a reason on failure (caller deletes the partial output).
+     *
+     * TS-specific handling that the old version lacked — and which made
+     * muxing fail or produce a silent file that Dart then completed as
+     * video-only:
+     *  - AAC in TS is ADTS: the extractor format often has no csd-0
+     *    (AudioSpecificConfig), which MediaMuxer needs for MP4. Synthesize
+     *    it from sample rate / channel count when missing.
+     *  - TS presentation timestamps start at a large PTS offset and the
+     *    two streams start at different offsets: normalize both to a
+     *    common zero origin and force strictly monotonic timestamps per
+     *    track (MediaMuxer rejects/zeroes non-monotonic samples).
+     *  - Verify the finished output really has an audio track and that
+     *    audio samples were written; report counts so Dart can retry the
+     *    audio download instead of completing without sound.
+     *
+     * Speed: one reusable 4 MB direct buffer (grown only if a single
+     * sample exceeds it), no allocations in the copy loop. Muxing still
+     * rewrites the whole file sample-by-sample — for a ~1 GB movie that
+     * is the long finalize pause; Dart shows a "Merging audio…" phase.
      */
-    private fun muxMp4(videoPath: String, audioPath: String, outputPath: String) {
+    private fun muxMp4(
+        videoPath: String,
+        audioPath: String,
+        outputPath: String
+    ): Map<String, Any?> {
         val videoExtractor = MediaExtractor()
         val audioExtractor = MediaExtractor()
         var muxer: MediaMuxer? = null
         var muxerStarted = false
+        var videoSamples = 0
+        var audioSamples = 0
         try {
             videoExtractor.setDataSource(videoPath)
             audioExtractor.setDataSource(audioPath)
             val videoTrack = selectTrack(videoExtractor, "video/")
             val audioTrack = selectTrack(audioExtractor, "audio/")
-            require(videoTrack >= 0) { "No video track in $videoPath" }
-            require(audioTrack >= 0) { "No audio track in $audioPath" }
+            require(videoTrack >= 0) { "No video track in video part" }
+            require(audioTrack >= 0) { "No audio track in audio part" }
             videoExtractor.selectTrack(videoTrack)
             audioExtractor.selectTrack(audioTrack)
             val videoFormat = videoExtractor.getTrackFormat(videoTrack)
             val audioFormat = audioExtractor.getTrackFormat(audioTrack)
+            ensureAacConfig(audioFormat)
 
             muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             // Preserve portrait/landscape rotation when the source declares it.
@@ -185,20 +224,22 @@ class MainActivity : FlutterActivity() {
             muxer.start()
             muxerStarted = true
 
-            var bufferSize = 1024 * 1024
-            for (format in listOf(videoFormat, audioFormat)) {
-                try {
-                    if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
-                        bufferSize = maxOf(
-                            bufferSize,
-                            format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
-                        )
-                    }
-                } catch (_: Exception) {
-                }
-            }
-            val buffer = ByteBuffer.allocate(bufferSize)
+            var buffer = ByteBuffer.allocateDirect(4 * 1024 * 1024)
             val info = MediaCodec.BufferInfo()
+
+            // Common zero origin so A/V sync is preserved after removing
+            // the TS PTS offset; per-track last timestamps enforce
+            // monotonicity.
+            val firstVideo = videoExtractor.sampleTime
+            val firstAudio = audioExtractor.sampleTime
+            val originUs = when {
+                firstVideo >= 0L && firstAudio >= 0L -> minOf(firstVideo, firstAudio)
+                firstVideo >= 0L -> firstVideo
+                firstAudio >= 0L -> firstAudio
+                else -> 0L
+            }
+            var lastVideoUs = -1L
+            var lastAudioUs = -1L
 
             // Copy samples interleaved by presentation time so the output
             // stays seekable and audio/video remain in sync.
@@ -209,13 +250,43 @@ class MainActivity : FlutterActivity() {
                 val audioTime = if (audioDone) Long.MAX_VALUE else audioExtractor.sampleTime
                 if (videoTime < 0L && audioTime < 0L) break
                 if (!videoDone && (audioDone || (videoTime >= 0L && videoTime <= audioTime))) {
-                    videoDone = !copySample(videoExtractor, muxer, muxVideoTrack, buffer, info)
+                    if (videoExtractor.sampleSize > buffer.capacity()) {
+                        buffer = ByteBuffer.allocateDirect(
+                            videoExtractor.sampleSize.toInt()
+                        )
+                    }
+                    val written = copySample(
+                        videoExtractor, muxer, muxVideoTrack, buffer, info,
+                        originUs, lastVideoUs
+                    )
+                    if (written < 0L) {
+                        videoDone = true
+                    } else {
+                        lastVideoUs = written
+                        videoSamples++
+                    }
                 } else {
-                    audioDone = !copySample(audioExtractor, muxer, muxAudioTrack, buffer, info)
+                    if (audioExtractor.sampleSize > buffer.capacity()) {
+                        buffer = ByteBuffer.allocateDirect(
+                            audioExtractor.sampleSize.toInt()
+                        )
+                    }
+                    val written = copySample(
+                        audioExtractor, muxer, muxAudioTrack, buffer, info,
+                        originUs, lastAudioUs
+                    )
+                    if (written < 0L) {
+                        audioDone = true
+                    } else {
+                        lastAudioUs = written
+                        audioSamples++
+                    }
                 }
             }
-            // Stop outside the finally so a failure here propagates and the
-            // caller falls back instead of keeping a possibly invalid MP4.
+            require(videoSamples > 0) { "No video samples muxed" }
+            require(audioSamples > 0) { "No audio samples muxed" }
+            // Stop outside the finally so a failure here propagates instead
+            // of keeping a possibly invalid MP4.
             muxer.stop()
             muxerStarted = false
         } finally {
@@ -240,6 +311,68 @@ class MainActivity : FlutterActivity() {
             } catch (_: Exception) {
             }
         }
+        // Verify the output container really carries both tracks before
+        // Dart is told this download completed with sound.
+        var hasAudioTrack = false
+        var hasVideoTrack = false
+        val probe = MediaExtractor()
+        try {
+            probe.setDataSource(outputPath)
+            hasAudioTrack = selectTrack(probe, "audio/") >= 0
+            hasVideoTrack = selectTrack(probe, "video/") >= 0
+        } finally {
+            try {
+                probe.release()
+            } catch (_: Exception) {
+            }
+        }
+        require(hasVideoTrack) { "Muxed file has no video track" }
+        require(hasAudioTrack) { "Muxed file has no audio track" }
+        return mapOf(
+            "success" to true,
+            "videoSamples" to videoSamples,
+            "audioSamples" to audioSamples,
+            "hasAudioTrack" to hasAudioTrack,
+            "error" to null
+        )
+    }
+
+    /**
+     * AAC formats extracted from MPEG-TS (ADTS) often lack csd-0, without
+     * which MediaMuxer cannot write a valid MP4 audio track. Synthesize
+     * the 2-byte AudioSpecificConfig (AAC LC) from sample rate/channels.
+     */
+    private fun ensureAacConfig(format: MediaFormat) {
+        try {
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return
+            if (mime != MediaFormat.MIMETYPE_AUDIO_AAC) return
+            if (format.containsKey("csd-0")) return
+            val sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else {
+                44100
+            }
+            val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else {
+                2
+            }
+            val sampleRateIndex = AAC_SAMPLE_RATES.indexOf(sampleRate)
+            require(sampleRateIndex >= 0) { "Unsupported AAC sample rate $sampleRate" }
+            val profile = 2 // AAC LC
+            val config = ByteArray(2)
+            config[0] = ((profile shl 3) or (sampleRateIndex shr 1)).toByte()
+            config[1] = (((sampleRateIndex and 1) shl 7) or (channels shl 3)).toByte()
+            format.setByteBuffer("csd-0", ByteBuffer.wrap(config))
+            if (!format.containsKey(MediaFormat.KEY_AAC_PROFILE)) {
+                format.setInteger(MediaFormat.KEY_AAC_PROFILE, profile)
+            }
+        } catch (e: IllegalArgumentException) {
+            throw e
+        } catch (_: Exception) {
+            // Best effort: if synthesis fails, addTrack/write will surface
+            // the real error and Dart retries/fails visibly.
+        }
     }
 
     private fun selectTrack(extractor: MediaExtractor, mimePrefix: String): Int {
@@ -250,21 +383,29 @@ class MainActivity : FlutterActivity() {
         return -1
     }
 
-    /** Copy one sample; returns false when the extractor is at end of stream. */
+    /**
+     * Copy one sample with its timestamp normalized by [originUs] and
+     * forced strictly after [lastUs]. Returns the written timestamp, or
+     * -1 at end of stream. Write errors propagate (never swallowed).
+     */
     private fun copySample(
         extractor: MediaExtractor,
         muxer: MediaMuxer,
         muxTrack: Int,
         buffer: ByteBuffer,
-        info: MediaCodec.BufferInfo
-    ): Boolean {
+        info: MediaCodec.BufferInfo,
+        originUs: Long,
+        lastUs: Long
+    ): Long {
         buffer.clear()
         val size = extractor.readSampleData(buffer, 0)
-        if (size < 0) return false
+        if (size < 0) return -1L
         info.offset = 0
         info.size = size
-        val time = extractor.sampleTime
-        info.presentationTimeUs = if (time < 0L) 0L else time
+        val rawTime = extractor.sampleTime
+        var timeUs = if (rawTime < 0L) 0L else maxOf(0L, rawTime - originUs)
+        if (timeUs <= lastUs) timeUs = lastUs + 1L
+        info.presentationTimeUs = timeUs
         info.flags = if (
             extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0
         ) {
@@ -274,7 +415,7 @@ class MainActivity : FlutterActivity() {
         }
         muxer.writeSampleData(muxTrack, buffer, info)
         extractor.advance()
-        return true
+        return timeUs
     }
 
     private fun downloadServiceIntent(action: String, text: String, percent: Int): Intent {
@@ -690,4 +831,10 @@ private fun extractYouTube(url: String, cookies: String?): Map<String, Any?>? {
         "videoStreams" to videos.values.toList(),
         "audioStreams" to audios
     )
+
 }
+
+private val AAC_SAMPLE_RATES = intArrayOf(
+    96000, 88200, 64000, 48000, 44100, 32000,
+    24000, 22050, 16000, 12000, 11025, 8000, 7350
+)
