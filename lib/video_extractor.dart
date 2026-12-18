@@ -267,8 +267,11 @@ VideoInfo parseYouTubePlayerResponse(
         final f = (fps != null && fps > 30) ? '$fps' : '';
         // Progressive formats contain audio; adaptive video-only do not
         // (paired formats get a "with audio" label further below).
+        // These direct googlevideo URLs 403 after ~32 MB, unlike HLS
+        // segments, so warn in the label (e.g. 2160p only exists here).
         final audioNote = progressive ? '' : ' • no audio';
-        label = '$q$f • ${container.toUpperCase()}$audioNote';
+        label =
+            '$q$f • ${container.toUpperCase()}$audioNote • may stop (no HLS)';
       }
       rawFormats.add((
         format: VideoFormat(
@@ -355,7 +358,7 @@ VideoInfo parseYouTubePlayerResponse(
       final q = f.label.split(' •').first;
       offer(
         VideoFormat(
-          label: '$q • MP4 • with audio',
+          label: '$q • MP4 • with audio • may stop (no HLS)',
           url: f.url,
           height: f.height,
           fps: f.fps,
@@ -544,12 +547,30 @@ VideoInfo? parseHlsMaster(
   return (urls: urls, durationSeconds: duration);
 }
 
-/// InnerTube clients tried in order: IOS first (it returns an HLS manifest
-/// whose segments avoid the googlevideo direct-URL 403 byte budget), then
-/// ANDROID / ANDROID_VR adaptive formats as fallback. YouTube periodically
+/// InnerTube clients tried in order: VISIONOS first (returns an HLS
+/// manifest without poToken and, unlike IOS, is not login-walled on some
+/// networks), then IOS (also HLS; retried up to 3 times, see fetchYouTube),
+/// then ANDROID_VR and ANDROID, checking
+/// each response for an HLS manifest before using adaptive formats. YouTube periodically
 /// rejects old client versions with HTTP 400, so several current clients
 /// are kept.
 const _youTubeClients = <Map<String, Object>>[
+  {
+    'name': '101',
+    'userAgent':
+        'com.google.visionos.youtube/1.02 (RealityDevice14,1; U; CPU '
+        'visionOS 2_0 like Mac OS X;)',
+    'client': {
+      'clientName': 'VISIONOS',
+      'clientVersion': '1.02',
+      'deviceModel': 'RealityDevice14,1',
+      'osName': 'visionOS',
+      'osVersion': '2.0',
+      'platform': 'MOBILE',
+      'hl': 'en',
+      'gl': 'US',
+    },
+  },
   {
     'name': '5',
     'userAgent':
@@ -561,21 +582,6 @@ const _youTubeClients = <Map<String, Object>>[
       'deviceModel': 'iPhone16,2',
       'osName': 'iOS',
       'osVersion': '18.3.2.22D82',
-      'platform': 'MOBILE',
-      'hl': 'en',
-      'gl': 'US',
-    },
-  },
-  {
-    'name': '3',
-    'userAgent':
-        'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
-    'client': {
-      'clientName': 'ANDROID',
-      'clientVersion': '20.10.38',
-      'androidSdkVersion': 35,
-      'osName': 'Android',
-      'osVersion': '15',
       'platform': 'MOBILE',
       'hl': 'en',
       'gl': 'US',
@@ -599,6 +605,21 @@ const _youTubeClients = <Map<String, Object>>[
       'gl': 'US',
     },
   },
+  {
+    'name': '3',
+    'userAgent':
+        'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
+    'client': {
+      'clientName': 'ANDROID',
+      'clientVersion': '20.10.38',
+      'androidSdkVersion': 35,
+      'osName': 'Android',
+      'osVersion': '15',
+      'platform': 'MOBILE',
+      'hl': 'en',
+      'gl': 'US',
+    },
+  },
 ];
 
 Future<VideoInfo> fetchYouTube(String url) async {
@@ -607,75 +628,102 @@ Future<VideoInfo> fetchYouTube(String url) async {
     throw VideoExtractException('Not a valid YouTube video link.');
   }
   Object? lastError;
+  // Adaptive (direct-URL) result kept as fallback while other clients are
+  // still tried for an HLS manifest, which downloads without the ~32 MB
+  // googlevideo 403 cutoff. HLS AVC variants top out at 1080p, so higher
+  // qualities (1440p/2160p) only exist as adaptive and may stop partway.
+  VideoInfo? adaptiveFallback;
   for (final spec in _youTubeClients) {
     final clientContext = spec['client']! as Map<String, Object>;
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 20)
-      ..userAgent = spec['userAgent']! as String;
-    try {
-      final req = await client.postUrl(
-        Uri.parse(
-          'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-        ),
-      );
-      req.headers.contentType = ContentType.json;
-      req.headers.set('X-YouTube-Client-Name', spec['name']! as String);
-      req.headers.set(
-        'X-YouTube-Client-Version',
-        clientContext['clientVersion']! as String,
-      );
-      req.write(
-        jsonEncode({
-          'videoId': id,
-          'context': {'client': clientContext},
-          'playbackContext': {
-            'contentPlaybackContext': {'html5Preference': 'HTML5_PREF_WANTS'},
-          },
-          'racyCheckOk': true,
-          'contentCheckOk': true,
-        }),
-      );
-      final resp = await req.close();
-      final body = await resp.transform(utf8.decoder).join();
-      if (resp.statusCode != 200) {
-        lastError = 'HTTP ${resp.statusCode}';
-        continue; // try the next client
+    final isIos = clientContext['clientName'] == 'IOS';
+    // IOS is the HLS source and can transiently fail (LOGIN_REQUIRED,
+    // missing manifest, master fetch error), so retry it up to 3 attempts
+    // with 1 s / 2 s backoff before falling to the other clients.
+    final attempts = isIos ? 3 : 1;
+    for (var attempt = 1; attempt <= attempts; attempt++) {
+      if (attempt > 1) {
+        await Future<void>.delayed(Duration(seconds: attempt - 1));
       }
-      final json = jsonDecode(body) as Map<String, dynamic>;
-      // Prefer HLS (iOS client): its segments download without the
-      // googlevideo direct-URL HTTP 403 byte budget (~24 MB). Any HLS
-      // failure falls through to the adaptive formats of this response.
-      final streaming = json['streamingData'] as Map<String, dynamic>?;
-      final hlsUrl = streaming?['hlsManifestUrl'] as String?;
-      if (hlsUrl != null && hlsUrl.isNotEmpty) {
-        try {
-          final master = await _fetchHlsMaster(hlsUrl);
-          final details = json['videoDetails'] as Map<String, dynamic>?;
-          final info = parseHlsMaster(
-            master,
-            title: (details?['title'] as String?)?.trim() ?? '',
-            pageUrl: url,
-            baseUrl: hlsUrl,
-            durationSeconds:
-                int.tryParse('${details?['lengthSeconds'] ?? ''}') ?? 0,
-          );
-          if (info != null) return info;
-        } catch (_) {
-          // Fall through to adaptive formats below.
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 20)
+        ..userAgent = spec['userAgent']! as String;
+      try {
+        final req = await client.postUrl(
+          Uri.parse(
+            'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+          ),
+        );
+        req.headers.contentType = ContentType.json;
+        req.headers.set('X-YouTube-Client-Name', spec['name']! as String);
+        req.headers.set(
+          'X-YouTube-Client-Version',
+          clientContext['clientVersion']! as String,
+        );
+        req.write(
+          jsonEncode({
+            'videoId': id,
+            'context': {'client': clientContext},
+            'playbackContext': {
+              'contentPlaybackContext': {'html5Preference': 'HTML5_PREF_WANTS'},
+            },
+            'racyCheckOk': true,
+            'contentCheckOk': true,
+          }),
+        );
+        final resp = await req.close();
+        final body = await resp.transform(utf8.decoder).join();
+        if (resp.statusCode != 200) {
+          lastError = 'HTTP ${resp.statusCode}';
+          continue; // retry IOS, or try the next client
         }
+        final json = jsonDecode(body) as Map<String, dynamic>;
+        // Prefer HLS: its segments download without the googlevideo
+        // direct-URL HTTP 403 byte budget (~32 MB). Check every client's
+        // response for a manifest, not just IOS.
+        final streaming = json['streamingData'] as Map<String, dynamic>?;
+        final hlsUrl = streaming?['hlsManifestUrl'] as String?;
+        if (hlsUrl != null && hlsUrl.isNotEmpty) {
+          try {
+            final master = await _fetchHlsMaster(
+              hlsUrl,
+              spec['userAgent']! as String,
+            );
+            final details = json['videoDetails'] as Map<String, dynamic>?;
+            final info = parseHlsMaster(
+              master,
+              title: (details?['title'] as String?)?.trim() ?? '',
+              pageUrl: url,
+              baseUrl: hlsUrl,
+              durationSeconds:
+                  int.tryParse('${details?['lengthSeconds'] ?? ''}') ?? 0,
+            );
+            if (info != null) return info;
+          } catch (_) {
+            // Master fetch/parse failed; IOS gets another attempt above,
+            // other clients fall through to adaptive formats below.
+          }
+        }
+        // No usable HLS from this response. Keep adaptive formats as
+        // fallback, but keep trying (IOS retries, then other clients)
+        // for an HLS manifest before giving up on it.
+        try {
+          adaptiveFallback ??= parseYouTubePlayerResponse(json, pageUrl: url);
+        } on VideoExtractException catch (e) {
+          lastError = e;
+        }
+      } on VideoExtractException catch (e) {
+        // One client may be login-walled while another works (e.g. IOS
+        // LOGIN_REQUIRED, ANDROID fine), so retry/try the next client and
+        // only surface the error when every client has failed.
+        lastError = e;
+      } catch (e) {
+        lastError = e;
+      } finally {
+        client.close(force: true);
       }
-      return parseYouTubePlayerResponse(json, pageUrl: url);
-    } on VideoExtractException catch (e) {
-      // One client may be login-walled while another works (e.g. IOS
-      // LOGIN_REQUIRED, ANDROID fine), so try the next client and only
-      // surface the error when every client has failed.
-      lastError = e;
-    } catch (e) {
-      lastError = e;
-    } finally {
-      client.close(force: true);
     }
   }
+  if (adaptiveFallback != null) return adaptiveFallback;
   if (lastError is VideoExtractException) throw lastError;
   throw VideoExtractException(
     'YouTube request failed ($lastError). '
@@ -683,14 +731,12 @@ Future<VideoInfo> fetchYouTube(String url) async {
   );
 }
 
-/// Fetch an HLS master playlist with the iOS YouTube user agent (the client
-/// the manifest was issued for).
-Future<String> _fetchHlsMaster(String url) async {
+/// Fetch an HLS master playlist with the user agent of the client the
+/// manifest was issued for (VISIONOS/IOS/...).
+Future<String> _fetchHlsMaster(String url, String userAgent) async {
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 20)
-    ..userAgent =
-        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 '
-        'like Mac OS X;)';
+    ..userAgent = userAgent;
   try {
     final req = await client.getUrl(Uri.parse(url));
     final resp = await req.close();

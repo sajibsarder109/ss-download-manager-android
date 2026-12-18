@@ -849,10 +849,11 @@ class DownloadManager extends ChangeNotifier {
       ..connectionTimeout = const Duration(seconds: 30)
       // googlevideo URLs are issued for a YouTube client; matching its user
       // agent avoids 403s on the media requests. HLS playlists/segments come
-      // from the iOS client, direct URLs from the Android client.
+      // from the VISIONOS client (tried first for manifests), direct URLs
+      // from the Android client.
       ..userAgent = item.isHls
-          ? 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 '
-                'like Mac OS X;)'
+          ? 'com.google.visionos.youtube/1.02 (RealityDevice14,1; U; CPU '
+                'visionOS 2_0 like Mac OS X;)'
           : host.contains('googlevideo.com')
           ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
           : 'SSDM/1.0 (Android)';
