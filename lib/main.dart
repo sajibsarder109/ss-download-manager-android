@@ -120,7 +120,8 @@ MuxResult parseMuxResult(Object? raw) {
 /// Bilingual, user-visible mux failure (shown in the item error field;
 /// the item stays resumable instead of completing without sound).
 String muxFailureMessage(String? detail) {
-  final base = 'Audio merge failed — tap resume to retry. / '
+  final base =
+      'Audio merge failed — tap resume to retry. / '
       'অডিও জোড়া দেওয়া যায়নি — আবার চেষ্টা করতে resume চাপুন।';
   return (detail == null || detail.isEmpty) ? base : '$base ($detail)';
 }
@@ -160,6 +161,36 @@ int hlsBaseSegmentCount({
   return doneCount > 0 ? doneCount : 0;
 }
 
+/// Claim-based worker pool for parallel HLS segments: each index in
+/// [todo] is claimed exactly once (single-isolate increment is atomic),
+/// workers exit when the list is exhausted. Extracted for regression
+/// tests (v1.4.3: downloads stuck at 0 B).
+Future<void> runHlsWorkers(
+  List<int> todo,
+  int workers,
+  Future<void> Function(int index) fetch,
+) async {
+  var next = 0;
+  Future<void> worker() async {
+    while (true) {
+      if (next >= todo.length) return;
+      final index = todo[next++];
+      await fetch(index);
+    }
+  }
+
+  final count = workers < 1 ? 1 : workers;
+  await Future.wait([
+    for (var i = 0; i < min(count, max(1, todo.length)); i++) worker(),
+  ]);
+}
+
+/// Parallel HLS produced no bytes within the watchdog window; caller
+/// retries the stream sequentially.
+class _ParallelStalled implements Exception {
+  const _ParallelStalled();
+}
+
 const Map<String, List<String>> kCategoryExts = {
   'Video': ['mp4', 'mkv', 'webm', 'avi', 'mov', 'm4v', '3gp', 'ts', 'm3u8'],
   'Music': ['mp3', 'm4a', 'aac', 'ogg', 'flac', 'wav', 'opus'],
@@ -170,8 +201,9 @@ const Map<String, List<String>> kCategoryExts = {
 };
 
 String categoryForFile(String fileName) {
-  final ext =
-      fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '';
+  final ext = fileName.contains('.')
+      ? fileName.split('.').last.toLowerCase()
+      : '';
   for (final e in kCategoryExts.entries) {
     if (e.value.contains(ext)) return e.key;
   }
@@ -320,8 +352,7 @@ const Map<String, Map<String, String>> kStrings = {
     'wifiOnly': 'Wi-Fi only downloads',
     'folderName': 'Download folder name',
     'torrentTitle': 'Torrent / magnet link',
-    'torrentBody':
-        'SSDM does not have a built-in torrent engine yet (planned). Open this link in an installed torrent app?',
+    'torrentBody': 'SSDM does not have a built-in torrent engine yet (planned). Open this link in an installed torrent app?',
     'openTorrentApp': 'Open torrent app',
     'downloadTorrentFile': 'Download .torrent file',
     'detectedMedia': 'Detected media',
@@ -399,8 +430,7 @@ const Map<String, Map<String, String>> kStrings = {
     'wifiOnly': 'শুধু Wi-Fi-তে ডাউনলোড',
     'folderName': 'ডাউনলোড ফোল্ডারের নাম',
     'torrentTitle': 'টরেন্ট / ম্যাগনেট লিংক',
-    'torrentBody':
-        'SSDM-এ এখনো বিল্ট-ইন টরেন্ট ইঞ্জিন নেই (পরিকল্পনায় আছে)। ইনস্টল করা টরেন্ট অ্যাপে খুলবেন?',
+    'torrentBody': 'SSDM-এ এখনো বিল্ট-ইন টরেন্ট ইঞ্জিন নেই (পরিকল্পনায় আছে)। ইনস্টল করা টরেন্ট অ্যাপে খুলবেন?',
     'openTorrentApp': 'টরেন্ট অ্যাপ খুলুন',
     'downloadTorrentFile': '.torrent ফাইল ডাউনলোড',
     'detectedMedia': 'পাওয়া মিডিয়া',
@@ -513,31 +543,31 @@ class DownloadItem {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'url': url,
-        'fileName': fileName,
-        'totalBytes': totalBytes,
-        'segments': segments.map((s) => s.toJson()).toList(),
-        'status': status.name,
-        'error': error,
-        'savePath': savePath,
-        'dirPath': dirPath,
-        'createdAt': createdAt,
-        'connections': connections,
-        'audioUrl': audioUrl,
-        'sourceUrl': sourceUrl,
-        'formatHeight': formatHeight,
-        'audioBytes': audioBytes,
-        'audioDownloaded': audioDownloaded,
-        'videoBytes': videoBytes,
-        'estimatedBytes': estimatedBytes,
-        'formatBitrate': formatBitrate,
-        'isHls': isHls,
-        'hlsSegDone': hlsSegDone,
-        'hlsAudioSegDone': hlsAudioSegDone,
-        'finalBytes': finalBytes,
-        'phase': phase,
-      };
+    'id': id,
+    'url': url,
+    'fileName': fileName,
+    'totalBytes': totalBytes,
+    'segments': segments.map((s) => s.toJson()).toList(),
+    'status': status.name,
+    'error': error,
+    'savePath': savePath,
+    'dirPath': dirPath,
+    'createdAt': createdAt,
+    'connections': connections,
+    'audioUrl': audioUrl,
+    'sourceUrl': sourceUrl,
+    'formatHeight': formatHeight,
+    'audioBytes': audioBytes,
+    'audioDownloaded': audioDownloaded,
+    'videoBytes': videoBytes,
+    'estimatedBytes': estimatedBytes,
+    'formatBitrate': formatBitrate,
+    'isHls': isHls,
+    'hlsSegDone': hlsSegDone,
+    'hlsAudioSegDone': hlsAudioSegDone,
+    'finalBytes': finalBytes,
+    'phase': phase,
+  };
 
   factory DownloadItem.fromJson(Map<String, dynamic> j) {
     var st = DlStatus.values.firstWhere(
@@ -806,8 +836,9 @@ class DownloadManager extends ChangeNotifier {
   /// download, updates the notification at most every ~2 s, stops when no
   /// download is active. Fire-and-forget; failures never affect downloads.
   void _syncDownloadService() {
-    final active =
-        items.where((i) => i.status == DlStatus.downloading).toList();
+    final active = items
+        .where((i) => i.status == DlStatus.downloading)
+        .toList();
     if (active.isEmpty) {
       if (_serviceRunning) {
         _serviceRunning = false;
@@ -822,9 +853,11 @@ class DownloadManager extends ChangeNotifier {
     final percent = first.totalBytes > 0
         ? (first.progress * 100).round().clamp(0, 100)
         : -1;
-    final label =
-        active.length == 1 ? first.fileName : '${active.length} downloads';
-    final text = '$label • ${formatSpeed(totalSpeed)}'
+    final label = active.length == 1
+        ? first.fileName
+        : '${active.length} downloads';
+    final text =
+        '$label • ${formatSpeed(totalSpeed)}'
         '${percent >= 0 ? ' • $percent%' : ''}';
     if (!_serviceRunning) {
       _serviceRunning = true;
@@ -847,10 +880,12 @@ class DownloadManager extends ChangeNotifier {
       }();
     } else if (now.difference(_lastServiceUpdate).inMilliseconds >= 2000) {
       _lastServiceUpdate = now;
-      systemChannel.invokeMethod<bool>('updateDownloadService', {
-        'text': text,
-        'percent': percent,
-      }).catchError((_) => false);
+      systemChannel
+          .invokeMethod<bool>('updateDownloadService', {
+            'text': text,
+            'percent': percent,
+          })
+          .catchError((_) => false);
     }
   }
 
@@ -1001,10 +1036,12 @@ class DownloadManager extends ChangeNotifier {
   File _audioPartFile(DownloadItem item) =>
       File('${_partFile(item).path}.audio');
 
-  Directory _hlsSegDir(DownloadItem item, {required bool audioStream}) =>
-      Directory(
-        '${audioStream ? _audioPartFile(item).path : _partFile(item).path}.segs',
-      );
+  Directory _hlsSegDir(
+    DownloadItem item, {
+    required bool audioStream,
+  }) => Directory(
+    '${audioStream ? _audioPartFile(item).path : _partFile(item).path}.segs',
+  );
 
   Future<void> _deleteHlsSegDirs(DownloadItem item) async {
     for (final audio in [false, true]) {
@@ -1022,7 +1059,7 @@ class DownloadManager extends ChangeNotifier {
     final dot = fileName.lastIndexOf('.');
     final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
     final ext = dot > 0 ? fileName.substring(dot) : '';
-    for (var i = 1;; i++) {
+    for (var i = 1; ; i++) {
       candidate = '$base/$stem ($i)$ext';
       if (!await File(candidate).exists()) return candidate;
     }
@@ -1057,10 +1094,10 @@ class DownloadManager extends ChangeNotifier {
       // from the Android client.
       ..userAgent = item.isHls
           ? 'com.google.visionos.youtube/1.02 (RealityDevice14,1; U; CPU '
-              'visionOS 2_0 like Mac OS X;)'
+                'visionOS 2_0 like Mac OS X;)'
           : host.contains('googlevideo.com')
-              ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
-              : 'SSDM/1.0 (Android)';
+          ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
+          : 'SSDM/1.0 (Android)';
     item.activeClient = c;
     return c;
   }
@@ -1482,15 +1519,20 @@ class DownloadManager extends ChangeNotifier {
       if (item.pauseRequested) throw const _Paused();
       final playlistUrl = audioStream ? item.audioUrl! : item.url;
       try {
-        final req = await client.getUrl(Uri.parse(playlistUrl));
+        final req = await client
+            .getUrl(Uri.parse(playlistUrl))
+            .timeout(const Duration(seconds: 30));
         _applySessionHeaders(req, playlistUrl);
-        final resp = await req.close();
+        final resp = await req.close().timeout(const Duration(seconds: 30));
         if (resp.statusCode != 200) {
           final code = resp.statusCode;
           await resp.drain<void>().catchError((_) {});
           throw HttpException('HTTP $code');
         }
-        final body = await resp.transform(utf8.decoder).join();
+        final body = await resp
+            .transform(utf8.decoder)
+            .join()
+            .timeout(const Duration(seconds: 30));
         final parsed = parseHlsSegments(body, baseUrl: playlistUrl);
         if (parsed.urls.isEmpty) {
           throw const HttpException('HLS playlist has no segments');
@@ -1510,9 +1552,11 @@ class DownloadManager extends ChangeNotifier {
           final backoffMs = min(30000, 500 << min(failures, 6));
           await Future.delayed(Duration(milliseconds: backoffMs));
           if (item.pauseRequested) throw const _Paused();
-          if (!await _refreshYouTubeUrl(item, audio: audioStream)) {
-            if (failures >= 10) rethrow;
-          }
+          // Cap total failures even when refresh 'succeeds': parallel
+          // workers can trigger persistent 403s and an uncapped
+          // refresh-retry loop hung downloads at 0 B forever (v1.4.2).
+          if (failures >= 10) rethrow;
+          await _refreshYouTubeUrl(item, audio: audioStream);
           continue;
         }
         failures++;
@@ -1539,6 +1583,7 @@ class DownloadManager extends ChangeNotifier {
     DownloadItem item,
     HttpClient client, {
     required bool audioStream,
+    bool sequentialFallback = false,
   }) async {
     final file = audioStream ? _audioPartFile(item) : _partFile(item);
     final segDir = _hlsSegDir(item, audioStream: audioStream);
@@ -1684,8 +1729,28 @@ class DownloadManager extends ChangeNotifier {
       return refreshing!;
     }
 
+    // Watchdog (v1.4.3): parallel mode that yields zero bytes in 20 s
+    // (e.g. 403-refresh loop) aborts and retries sequentially.
+    var bytesReceived = 0;
+    var parallelAborted = false;
+    final streamStarted = DateTime.now();
+    Timer? watchdog;
+    if (!sequentialFallback && todo.isNotEmpty) {
+      watchdog = Timer.periodic(const Duration(seconds: 2), (_) {
+        if (bytesReceived == 0 &&
+            DateTime.now().difference(streamStarted).inSeconds >= 20) {
+          parallelAborted = true;
+          try {
+            client.close(force: true);
+          } catch (_) {}
+        }
+      });
+    }
+
     Future<void> fetchSegment(int index) async {
-      await segDir.create(recursive: true);
+      try {
+        await segDir.create(recursive: true);
+      } catch (_) {}
       final tmp = File('${segDir.path}/${hlsSegmentFileName(index)}.tmp');
       final dest = File('${segDir.path}/${hlsSegmentFileName(index)}');
       var attempts = 0;
@@ -1695,11 +1760,12 @@ class DownloadManager extends ChangeNotifier {
         var written = 0;
         try {
           final url = segUrls[index];
-          final req = await client.getUrl(Uri.parse(url));
+          if (parallelAborted) throw const _ParallelStalled();
+          final req = await client
+              .getUrl(Uri.parse(url))
+              .timeout(const Duration(seconds: 30));
           _applySessionHeaders(req, url);
-          final resp = await req.close().timeout(
-                const Duration(seconds: 30),
-              );
+          final resp = await req.close().timeout(const Duration(seconds: 30));
           if (resp.statusCode != 200) {
             final code = resp.statusCode;
             await resp.drain<void>().catchError((_) {});
@@ -1709,13 +1775,15 @@ class DownloadManager extends ChangeNotifier {
           try {
             // Stall timeout: no bytes for 30 s means a dead connection;
             // abort and retry instead of hanging at low speed.
-            await for (final chunk
-                in resp.timeout(const Duration(seconds: 30))) {
+            await for (final chunk in resp.timeout(
+              const Duration(seconds: 30),
+            )) {
               if (item.pauseRequested) throw const _Paused();
               await limiter.acquire(chunk.length);
               if (item.pauseRequested) throw const _Paused();
               sink.add(chunk);
               written += chunk.length;
+              bytesReceived += chunk.length;
               setStreamBytes(streamBytes() + chunk.length);
             }
             await sink.flush();
@@ -1739,6 +1807,7 @@ class DownloadManager extends ChangeNotifier {
           try {
             if (await tmp.exists()) await tmp.delete();
           } catch (_) {}
+          if (parallelAborted) throw const _ParallelStalled();
           if (e is _Paused || item.pauseRequested) throw const _Paused();
           final code = e is HttpException
               ? int.tryParse(e.message.replaceAll('HTTP ', ''))
@@ -1751,13 +1820,17 @@ class DownloadManager extends ChangeNotifier {
             final backoffMs = min(30000, 500 << min(refreshes, 6));
             await Future.delayed(Duration(milliseconds: backoffMs));
             if (item.pauseRequested) throw const _Paused();
+            if (refreshes > 5) rethrow;
             if (await refreshPlaylist()) {
+              if (parallelAborted) throw const _ParallelStalled();
               if (index >= segUrls.length) {
                 throw const HttpException(
                   'HLS playlist changed during download',
                 );
               }
-              attempts = 0; // fresh URLs get a fresh attempt budget
+              // Fresh URLs get some budget back, never a full reset:
+              // resetting to 0 made 403-refresh loop forever at 0 B.
+              attempts = min(attempts, 5);
               continue;
             }
             if (attempts >= 10) rethrow;
@@ -1772,20 +1845,32 @@ class DownloadManager extends ChangeNotifier {
       }
     }
 
-    var nextTodo = 0;
-    Future<void> worker() async {
-      while (true) {
+    final workers = sequentialFallback
+        ? 1
+        : item.connections.clamp(1, 6).toInt();
+    try {
+      await runHlsWorkers(todo, workers, (index) async {
         if (item.pauseRequested) throw const _Paused();
-        if (nextTodo >= todo.length) return;
-        final index = todo[nextTodo++];
         await fetchSegment(index);
-      }
+      });
+    } on _ParallelStalled {
+      watchdog?.cancel();
+      if (item.pauseRequested) throw const _Paused();
+      item.error =
+          'Parallel download stalled; switched to sequential. / '
+          'Parallel download আটকে গেছে; sequential-এ বদলে দেওয়া হয়েছে।';
+      persist();
+      // Old client was force-closed by the watchdog; use a fresh one.
+      await _downloadHlsStream(
+        item,
+        _newClient(item),
+        audioStream: audioStream,
+        sequentialFallback: true,
+      );
+      return;
+    } finally {
+      watchdog?.cancel();
     }
-
-    final workers = item.connections.clamp(1, 6).toInt();
-    await Future.wait([
-      for (var i = 0; i < min(workers, max(1, todo.length)); i++) worker(),
-    ]);
     if (item.pauseRequested) throw const _Paused();
 
     // Concatenate prefix + segment files in order into the part file via
@@ -2369,8 +2454,8 @@ class _DownloadsPageState extends State<DownloadsPage>
                             c == 'All'
                                 ? manager.t('all')
                                 : c == 'Completed'
-                                    ? manager.t('completed')
-                                    : c,
+                                ? manager.t('completed')
+                                : c,
                           ),
                           selected: _category == c,
                           onSelected: (_) => setState(() => _category = c),
@@ -2411,35 +2496,35 @@ class _DownloadsPageState extends State<DownloadsPage>
   }
 
   Widget _stat(String label, String value) => Column(
-        children: [
-          Text(
-            value,
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-          ),
-          Text(label, style: const TextStyle(fontSize: 12)),
-        ],
-      );
+    children: [
+      Text(
+        value,
+        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+      ),
+      Text(label, style: const TextStyle(fontSize: 12)),
+    ],
+  );
 }
 
 Color categoryColor(String cat) => switch (cat) {
-      'Video' => Colors.red,
-      'Music' => Colors.purple,
-      'Images' => Colors.teal,
-      'Documents' => Colors.blue,
-      'Archives' => Colors.orange,
-      'Apps' => Colors.green,
-      _ => Colors.grey,
-    };
+  'Video' => Colors.red,
+  'Music' => Colors.purple,
+  'Images' => Colors.teal,
+  'Documents' => Colors.blue,
+  'Archives' => Colors.orange,
+  'Apps' => Colors.green,
+  _ => Colors.grey,
+};
 
 IconData categoryIcon(String cat) => switch (cat) {
-      'Video' => Icons.movie,
-      'Music' => Icons.music_note,
-      'Images' => Icons.image,
-      'Documents' => Icons.description,
-      'Archives' => Icons.folder_zip,
-      'Apps' => Icons.android,
-      _ => Icons.insert_drive_file,
-    };
+  'Video' => Icons.movie,
+  'Music' => Icons.music_note,
+  'Images' => Icons.image,
+  'Documents' => Icons.description,
+  'Archives' => Icons.folder_zip,
+  'Apps' => Icons.android,
+  _ => Icons.insert_drive_file,
+};
 
 class DownloadTile extends StatelessWidget {
   final DownloadItem item;
@@ -2449,8 +2534,9 @@ class DownloadTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final merging =
         item.phase == 'merging' && item.status == DlStatus.downloading;
-    final statusText =
-        merging ? manager.t('merging') : manager.t(item.status.name);
+    final statusText = merging
+        ? manager.t('merging')
+        : manager.t(item.status.name);
     final sizeText = item.totalBytes > 0
         ? '${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}'
         : formatBytes(item.downloadedBytes);
@@ -3153,7 +3239,8 @@ Future<void> showTorrentDialog(BuildContext context, String url) async {
   } else if (choice == 'app') {
     var ok = false;
     try {
-      ok = await systemChannel.invokeMethod<bool>('openExternal', {
+      ok =
+          await systemChannel.invokeMethod<bool>('openExternal', {
             'url': url,
           }) ??
           false;
@@ -3350,8 +3437,9 @@ class _BrowserPageState extends State<BrowserPage> {
         'SsdmMedia',
         onMessageReceived: (msg) {
           try {
-            final list =
-                (jsonDecode(msg.message) as List).map((e) => '$e').toList();
+            final list = (jsonDecode(msg.message) as List)
+                .map((e) => '$e')
+                .toList();
             final before = _media.length;
             _media.addAll(list);
             if (_media.length != before && mounted) setState(() {});
