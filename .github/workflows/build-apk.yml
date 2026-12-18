@@ -67,7 +67,18 @@ jobs:
           if "jitpack.io" not in settings.read_text():
               sys.exit("ERROR: JitPack repo not added to settings.gradle.kts")
 
-          app = pathlib.Path("regen/android/app/build.gradle.kts")
+          # Template root build.gradle.kts declares allprojects repositories,
+              # which FAIL_ON_PROJECT_REPOS rejects; remove that block (repos
+              # now come from settings dependencyResolutionManagement).
+              import re
+              root = pathlib.Path("regen/android/build.gradle.kts")
+              r = root.read_text()
+              r2 = re.sub(r"allprojects\s*\{\s*repositories\s*\{[^}]*\}\s*\}", "", r)
+              if "allprojects" in r2:
+                  sys.exit("ERROR: allprojects repositories block not removed")
+              root.write_text(r2)
+
+              app = pathlib.Path("regen/android/app/build.gradle.kts")
           s = app.read_text()
           # minSdk 24 < 33: NewPipeExtractor requires core library
           # desugaring with the desugar_jdk_libs_nio artifact.
