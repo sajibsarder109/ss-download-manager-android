@@ -344,4 +344,95 @@ https://gv.example/seg2.ts
       expect(formats.length, 2);
     });
   });
+
+  group('storage check + size estimate', () {
+    test('neededFreeBytes muxing needs ~2.2x minus already downloaded', () {
+      const gb = 1024 * 1024 * 1024;
+      // 6 GB video with muxing: ~13.2 GB free required up front.
+      expect(
+        neededFreeBytes(totalBytes: 6 * gb, muxing: true, alreadyDownloaded: 0),
+        (6 * gb * 2.2).ceil(),
+      );
+      // Already-downloaded part bytes reduce the additional need.
+      expect(
+        neededFreeBytes(
+          totalBytes: 6 * gb,
+          muxing: true,
+          alreadyDownloaded: 2 * gb,
+        ),
+        (6 * gb * 2.2).ceil() - 2 * gb,
+      );
+      // No muxing: just the file itself.
+      expect(
+        neededFreeBytes(totalBytes: 500, muxing: false, alreadyDownloaded: 0),
+        500,
+      );
+      expect(
+        neededFreeBytes(totalBytes: 500, muxing: false, alreadyDownloaded: 500),
+        0,
+      );
+      // Unknown size: check is skipped.
+      expect(
+        neededFreeBytes(totalBytes: -1, muxing: true, alreadyDownloaded: 0),
+        0,
+      );
+      expect(
+        neededFreeBytes(totalBytes: 0, muxing: false, alreadyDownloaded: 0),
+        0,
+      );
+    });
+    test('durationSeconds parsed and estimateFormatBytes', () {
+      final info = parseYouTubePlayerResponse({
+        'videoDetails': {'title': 'Long Video', 'lengthSeconds': '3600'},
+        'streamingData': {
+          'formats': [
+            {
+              'url': 'https://rr.example/v720',
+              'mimeType': 'video/mp4; codecs="avc1"',
+              'height': 720,
+              'qualityLabel': '720p',
+              'bitrate': 2000000,
+            },
+          ],
+        },
+      });
+      expect(info.durationSeconds, 3600);
+      // No contentLength: estimate = bitrate * duration / 8.
+      expect(
+        estimateFormatBytes(info.formats.first, info.durationSeconds),
+        900000000,
+      );
+      // Exact size wins over the estimate.
+      const exact = VideoFormat(
+        label: '720p',
+        url: 'https://rr.example/v',
+        bitrate: 2000000,
+        sizeBytes: 12345,
+        container: 'mp4',
+      );
+      expect(estimateFormatBytes(exact, 3600), 12345);
+      // Unknown duration/bitrate -> null.
+      expect(estimateFormatBytes(exact, 0), 12345);
+      const noBitrate = VideoFormat(
+        label: '720p',
+        url: 'https://rr.example/v',
+        container: 'mp4',
+      );
+      expect(estimateFormatBytes(noBitrate, 3600), isNull);
+      // HLS master carries duration through.
+      final hls = parseHlsMaster(
+        '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,'
+        'CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1280x720\n'
+        'https://gv.example/v720.m3u8\n',
+        title: 'HLS',
+        pageUrl: '',
+        durationSeconds: 3600,
+      );
+      expect(hls!.durationSeconds, 3600);
+      expect(
+        estimateFormatBytes(hls.formats.first, hls.durationSeconds),
+        900000000,
+      );
+    });
+  });
 }
