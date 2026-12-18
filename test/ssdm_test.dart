@@ -451,4 +451,77 @@ https://gv.example/seg2.ts
       );
     });
   });
+
+  group('YouTube session (v1.4.0)', () {
+    test('parseVisitorData from ytcfg', () {
+      expect(
+        parseVisitorData('ytcfg.set({"VISITOR_DATA":"Cgt123abc","x":1})'),
+        'Cgt123abc',
+      );
+      expect(parseVisitorData('{"visitorData": "xyz-789"}'), 'xyz-789');
+      expect(parseVisitorData('no visitor here'), isNull);
+      expect(parseVisitorData('{"VISITOR_DATA":""}'), isNull);
+    });
+
+    test('isYouTubeLoggedInCookies', () {
+      expect(isYouTubeLoggedInCookies(null), isFalse);
+      expect(
+        isYouTubeLoggedInCookies('VISITOR_INFO1_LIVE=abc; YSC=def'),
+        isFalse,
+      );
+      expect(isYouTubeLoggedInCookies('SAPISID=abc; HSID=def'), isTrue);
+      expect(
+        isYouTubeLoggedInCookies('__Secure-3PAPISID=abc; SID=def'),
+        isTrue,
+      );
+    });
+
+    test('sapisidHashHeader', () {
+      expect(sapisidHashHeader(null), isNull);
+      expect(sapisidHashHeader('YSC=abc'), isNull);
+      final header = sapisidHashHeader(
+        'SAPISID=secretvalue',
+        timestampSeconds: 1700000000,
+      );
+      expect(header, startsWith('SAPISIDHASH 1700000000_'));
+      expect(header, isNot(contains('secretvalue')));
+    });
+
+    test('parseNewPipeResult maps streams with warning label', () {
+      final info = parseNewPipeResult({
+        'title': 'Movie',
+        'duration': 7200,
+        'videoStreams': [
+          {
+            'url': 'https://rr.googlevideo.com/v1080',
+            'height': 1080,
+            'bitrate': 4000000,
+            'format': 'MPEG_4',
+            'isVideoOnly': true,
+          },
+          {
+            'url': 'https://rr.googlevideo.com/v360',
+            'height': 360,
+            'bitrate': 500000,
+            'format': 'MPEG_4',
+            'isVideoOnly': false,
+          },
+        ],
+        'audioStreams': [
+          {
+            'url': 'https://rr.googlevideo.com/a1',
+            'bitrate': 128000,
+            'format': 'M4A',
+          },
+        ],
+      }, pageUrl: 'https://youtu.be/abc');
+      expect(info, isNotNull);
+      expect(info!.formats.first.height, 1080);
+      expect(info.formats.first.label, contains('may stop (no HLS)'));
+      expect(info.formats.first.audioUrl, 'https://rr.googlevideo.com/a1');
+      expect(info.formats.last.audioOnly, isTrue);
+      expect(info.durationSeconds, 7200);
+      expect(parseNewPipeResult({}, pageUrl: 'x'), isNull);
+    });
+  });
 }
