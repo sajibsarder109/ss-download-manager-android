@@ -665,13 +665,15 @@ private fun extractYouTube(url: String, cookies: String?): Map<String, Any?>? {
 
     val videos = LinkedHashMap<String, Map<String, Any?>>()
     for (stream in extractor.videoOnlyStreams) {
-        if (stream.url.isNotEmpty()) videos[stream.url] = videoMap(stream)
+        val u = stream.url
+        if (!u.isNullOrEmpty()) videos[u] = videoMap(stream)
     }
     for (stream in extractor.videoStreams) {
-        if (stream.url.isNotEmpty()) videos[stream.url] = videoMap(stream)
+        val u = stream.url
+        if (!u.isNullOrEmpty()) videos[u] = videoMap(stream)
     }
     val audios = extractor.audioStreams
-        .filter { it.url.isNotEmpty() }
+        .filter { !it.url.isNullOrEmpty() }
         .map { audioMap(it) }
     val hlsUrl = try {
         extractor.hlsUrl
