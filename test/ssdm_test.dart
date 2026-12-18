@@ -246,18 +246,18 @@ void main() {
     });
     test('matchFormat picks same height, closest fallback, best audio', () {
       VideoFormat v(int h) => VideoFormat(
-        label: '${h}p',
-        url: 'https://gv.example/$h',
-        height: h,
-        container: 'mp4',
-      );
+            label: '${h}p',
+            url: 'https://gv.example/$h',
+            height: h,
+            container: 'mp4',
+          );
       VideoFormat a(int kbps) => VideoFormat(
-        label: 'Audio $kbps',
-        url: 'https://gv.example/a$kbps',
-        bitrate: kbps * 1000,
-        container: 'm4a',
-        audioOnly: true,
-      );
+            label: 'Audio $kbps',
+            url: 'https://gv.example/a$kbps',
+            bitrate: kbps * 1000,
+            container: 'm4a',
+            audioOnly: true,
+          );
       final formats = [v(1080), v(720), v(360), a(64), a(128)];
       // Same height wins.
       expect(
@@ -354,8 +354,7 @@ https://gv.example/seg2.ts
       expect(parsed.durationSeconds, closeTo(12.5, 0.001));
     });
     test('parseGenericHtml finds mp4/m3u8', () {
-      const html =
-          '<video src="https://cdn.example/a.mp4"></video>'
+      const html = '<video src="https://cdn.example/a.mp4"></video>'
           '<script>var u="https://cdn.example/b.m3u8?tok=1";</script>';
       final formats = parseGenericHtml(html);
       expect(formats.length, 2);
@@ -618,6 +617,40 @@ https://gv.example/seg2.ts
       final round = DownloadItem.fromJson(item.toJson());
       expect(round.finalBytes, 95);
     });
+  });
+
+  test('HLS sequential by default, parallel only when enabled', () {
+    // v1.4.4: parallel segment workers stalled downloads at 0 B on the
+    // user's network; sequential must ignore the connections setting.
+    expect(hlsWorkerCount(parallelEnabled: false, connections: 6), 1);
+    expect(hlsWorkerCount(parallelEnabled: false, connections: 16), 1);
+    expect(hlsWorkerCount(parallelEnabled: true, connections: 6), 6);
+    expect(hlsWorkerCount(parallelEnabled: true, connections: 16), 6);
+    expect(hlsWorkerCount(parallelEnabled: true, connections: 1), 1);
+    expect(hlsWorkerCount(parallelEnabled: true, connections: 0), 1);
+  });
+
+  test('initial total falls back to estimate, never bare unknown', () {
+    expect(initialTotalBytes(totalBytes: 900, estimatedBytes: 800), 900);
+    expect(initialTotalBytes(totalBytes: -1, estimatedBytes: 800), 800);
+    expect(initialTotalBytes(totalBytes: -1, estimatedBytes: 0), -1);
+    final item = DownloadItem(
+      id: 'z',
+      url: 'https://example.com/v.mp4',
+      fileName: 'v.mp4',
+      createdAt: 0,
+      totalBytes: -1,
+      estimatedBytes: 1000,
+      segments: [Segment(0, 1 << 60, 250)],
+    );
+    expect(item.displayTotalBytes, 1000);
+    expect(item.progress, 0.25);
+  });
+
+  test('zero-byte timeout message is bilingual and resumable', () {
+    expect(noBytesTimeoutMessage(), contains('30 seconds'));
+    expect(noBytesTimeoutMessage(), contains('resume'));
+    expect(noBytesTimeoutMessage(), contains('৩০ সেকেন্ডে'));
   });
 
   test('runHlsWorkers claims each segment exactly once', () async {
