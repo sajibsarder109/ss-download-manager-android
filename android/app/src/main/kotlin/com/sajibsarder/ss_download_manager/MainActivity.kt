@@ -1,7 +1,19 @@
 package com.sajibsarder.ss_download_manager
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.StatFs
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -47,6 +59,26 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "isWifi" -> result.success(isWifiConnected())
+                    "startDownloadService" -> {
+                        val text = call.argument<String>("text") ?: "Downloading…"
+                        val percent = call.argument<Int>("percent") ?: -1
+                        result.success(startDownloadService(text, percent))
+                    }
+                    "updateDownloadService" -> {
+                        val text = call.argument<String>("text") ?: "Downloading…"
+                        val percent = call.argument<Int>("percent") ?: -1
+                        result.success(updateDownloadService(text, percent))
+                    }
+                    "stopDownloadService" -> {
+                        result.success(stopDownloadService())
+                    }
+                    "requestNotificationPermission" -> {
+                        result.success(requestNotificationPermission())
+                    }
+                    "freeSpaceBytes" -> {
+                        val path = call.argument<String>("path")
+                        result.success(freeSpaceBytes(path))
+                    }
                     "muxMp4" -> {
                         val video = call.argument<String>("video")
                         val audio = call.argument<String>("audio")
@@ -206,6 +238,87 @@ class MainActivity : FlutterActivity() {
         return true
     }
 
+    private fun downloadServiceIntent(action: String, text: String, percent: Int): Intent {
+        return Intent(this, DownloadService::class.java).apply {
+            this.action = action
+            putExtra(DownloadService.EXTRA_TEXT, text)
+            putExtra(DownloadService.EXTRA_PERCENT, percent)
+        }
+    }
+
+    private fun startDownloadService(text: String, percent: Int): Boolean {
+        return try {
+            val intent = downloadServiceIntent(
+                DownloadService.ACTION_START, text, percent
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun updateDownloadService(text: String, percent: Int): Boolean {
+        return try {
+            // Plain startService is fine: the service is already foreground.
+            startService(
+                downloadServiceIntent(DownloadService.ACTION_UPDATE, text, percent)
+            )
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun stopDownloadService(): Boolean {
+        return try {
+            startService(
+                downloadServiceIntent(DownloadService.ACTION_STOP, "", -1)
+            )
+            true
+        } catch (e: Exception) {
+            // Service may not be running; make sure it is stopped anyway.
+            try {
+                stopService(Intent(this, DownloadService::class.java))
+            } catch (_: Exception) {
+            }
+            false
+        }
+    }
+
+    /** Returns true if POST_NOTIFICATIONS is already granted (or not
+     * required); otherwise fires the runtime request and returns false. */
+    private fun requestNotificationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < 33) return true
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return true
+        }
+        return try {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001
+            )
+            false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Available bytes on the filesystem holding [path], or -1 if unknown. */
+    private fun freeSpaceBytes(path: String?): Long {
+        if (path.isNullOrEmpty()) return -1L
+        return try {
+            StatFs(path).availableBytes
+        } catch (e: Exception) {
+            -1L
+        }
+    }
+
     private fun isWifiConnected(): Boolean {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val network = cm.activeNetwork ?: return false
@@ -231,5 +344,168 @@ class MainActivity : FlutterActivity() {
             return intent.getStringExtra(Intent.EXTRA_TEXT)
         }
         return null
+    }
+}
+
+/**
+ * Foreground service that keeps the process (and CPU, via a partial wake
+ * lock) alive while downloads run in the background, so multi-GB downloads
+ * are not killed when the app is swiped away or the screen turns off.
+ * Note: Android 14+ limits dataSync foreground services to ~6 hours per
+ * day; after that the system stops the service (downloads then rely on
+ * resume). The download engine itself stays in Dart.
+ */
+class DownloadService : Service() {
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var foreground = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Downloading…"
+        val percent = intent?.getIntExtra(EXTRA_PERCENT, -1) ?: -1
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopForegroundCompat()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_UPDATE -> {
+                if (foreground) {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE)
+                        as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification(text, percent))
+                } else {
+                    startForegroundCompat(text, percent)
+                }
+            }
+            else -> startForegroundCompat(text, percent)
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        releaseWakeLock()
+        foreground = false
+        super.onDestroy()
+    }
+
+    // Android 15+: called when the dataSync foreground-service time budget
+    // runs out; the service must stop promptly.
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopForegroundCompat()
+        stopSelf(startId)
+    }
+
+    private fun startForegroundCompat(text: String, percent: Int) {
+        createChannel()
+        acquireWakeLock()
+        val notification = buildNotification(text, percent)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        foreground = true
+    }
+
+    private fun stopForegroundCompat() {
+        releaseWakeLock()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Exception) {
+        }
+        foreground = false
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE)
+            as NotificationManager
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Downloads",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            channel.description = "Download progress"
+            channel.setShowBadge(false)
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(text: String, percent: Int): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        var pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            pendingFlags = pendingFlags or PendingIntent.FLAG_IMMUTABLE
+        }
+        val pending = PendingIntent.getActivity(
+            this, 0, openIntent, pendingFlags
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        builder
+            .setContentTitle("SS Download Manager")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(pending)
+        if (percent in 0..100) {
+            builder.setProgress(100, percent, false)
+        } else {
+            builder.setProgress(0, 0, true)
+        }
+        return builder.build()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "SSDM:DownloadService"
+            ).apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
+    companion object {
+        const val ACTION_START = "com.sajibsarder.ss_download_manager.START"
+        const val ACTION_UPDATE = "com.sajibsarder.ss_download_manager.UPDATE"
+        const val ACTION_STOP = "com.sajibsarder.ss_download_manager.STOP"
+        const val EXTRA_TEXT = "text"
+        const val EXTRA_PERCENT = "percent"
+        private const val CHANNEL_ID = "downloads"
+        private const val NOTIFICATION_ID = 48765
     }
 }
