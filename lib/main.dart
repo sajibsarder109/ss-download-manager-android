@@ -81,6 +81,85 @@ Future<int> safeFileLength(File file) async {
 int chooseFinalBytes({required int actualBytes, required int knownBytes}) =>
     actualBytes > 0 ? actualBytes : knownBytes;
 
+/// Result of the platform muxMp4 call. Muxing is only a success when the
+/// output actually contains audio samples and an audio track — a mux that
+/// silently drops audio must never be reported as a completed download.
+class MuxResult {
+  final bool success;
+  final int videoSamples;
+  final int audioSamples;
+  final bool hasAudioTrack;
+  final String? error;
+  const MuxResult({
+    required this.success,
+    this.videoSamples = 0,
+    this.audioSamples = 0,
+    this.hasAudioTrack = false,
+    this.error,
+  });
+  bool get hasAudio => success && audioSamples > 0 && hasAudioTrack;
+}
+
+MuxResult parseMuxResult(Object? raw) {
+  if (raw is Map) {
+    return MuxResult(
+      success: raw['success'] == true,
+      videoSamples: (raw['videoSamples'] as num?)?.toInt() ?? 0,
+      audioSamples: (raw['audioSamples'] as num?)?.toInt() ?? 0,
+      hasAudioTrack: raw['hasAudioTrack'] == true,
+      error: raw['error']?.toString(),
+    );
+  }
+  // Legacy boolean reply: no sample/track proof, so treat as unverified.
+  return MuxResult(
+    success: raw == true,
+    error: raw == true ? 'Mux output not verified' : 'Mux failed',
+  );
+}
+
+/// Bilingual, user-visible mux failure (shown in the item error field;
+/// the item stays resumable instead of completing without sound).
+String muxFailureMessage(String? detail) {
+  final base = 'Audio merge failed — tap resume to retry. / '
+      'অডিও জোড়া দেওয়া যায়নি — আবার চেষ্টা করতে resume চাপুন।';
+  return (detail == null || detail.isEmpty) ? base : '$base ($detail)';
+}
+
+/// Persisted HLS segment counters are only trustworthy when the part file
+/// actually holds bytes; counters claiming done over a missing/empty part
+/// (e.g. the v1.4.0 audio part that was never created) must reset so the
+/// stream re-downloads instead of being skipped.
+bool hlsCountersNeedReset({required int doneCount, required int onDiskBytes}) =>
+    doneCount > 0 && onDiskBytes <= 0;
+
+/// Parallel HLS segments live as individual files in a '<part>.segs'
+/// directory; a segment file only appears (via rename from .tmp) once it
+/// is fully downloaded, so existing segment files are resume-safe.
+String hlsSegmentFileName(int index) => 'seg_$index';
+
+int? hlsSegmentIndex(String fileName) {
+  final m = RegExp(r'^seg_(\d+)$').firstMatch(fileName);
+  return m == null ? null : int.parse(m.group(1)!);
+}
+
+/// How many leading segments are already concatenated into the part file
+/// (legacy sequential downloads, or a previous run's prefix). With segment
+/// files present, the persisted done-counter counts prefix + segment
+/// files; without them it is all prefix — but only if the part actually
+/// holds bytes, otherwise nothing is trusted and all segments re-fetch.
+int hlsBaseSegmentCount({
+  required int doneCount,
+  required int segFileCount,
+  required int partBytes,
+}) {
+  if (partBytes <= 0) return 0;
+  if (segFileCount > 0) {
+    final base = doneCount - segFileCount;
+    return base > 0 ? base : 0;
+  }
+  return doneCount > 0 ? doneCount : 0;
+}
+
 const Map<String, List<String>> kCategoryExts = {
   'Video': ['mp4', 'mkv', 'webm', 'avi', 'mov', 'm4v', '3gp', 'ts', 'm3u8'],
   'Music': ['mp3', 'm4a', 'aac', 'ogg', 'flac', 'wav', 'opus'],
@@ -256,6 +335,7 @@ const Map<String, Map<String, String>> kStrings = {
     'ytNotLoggedIn': 'Not logged in — some videos need login to download',
     'ytLoginButton': 'Log in via Browser',
     'ytClearLogin': 'Clear YouTube login',
+    'merging': 'Merging audio…',
   },
   'bn': {
     'appTitle': 'SS Download Manager',
@@ -334,6 +414,7 @@ const Map<String, Map<String, String>> kStrings = {
     'ytNotLoggedIn': 'লগইন নেই — কিছু ভিডিওতে লগইন লাগে',
     'ytLoginButton': 'Browser দিয়ে লগইন করুন',
     'ytClearLogin': 'YouTube লগইন মুছুন',
+    'merging': 'অডিও জোড়া দেওয়া হচ্ছে…',
   },
 };
 
@@ -372,6 +453,7 @@ class DownloadItem {
   int hlsSegDone; // HLS video (or audio-only) segments already on disk
   int hlsAudioSegDone; // HLS paired-audio segments already on disk
   int finalBytes; // actual final file size once completed, 0 before
+  String? phase; // finalize phase, e.g. 'merging' while muxing audio
   List<Segment> segments;
   DlStatus status;
   String? error;
@@ -409,6 +491,7 @@ class DownloadItem {
     this.hlsSegDone = 0,
     this.hlsAudioSegDone = 0,
     this.finalBytes = 0,
+    this.phase,
   }) : segments = segments ?? [];
 
   int get downloadedBytes => finalBytes > 0
@@ -453,6 +536,7 @@ class DownloadItem {
         'hlsSegDone': hlsSegDone,
         'hlsAudioSegDone': hlsAudioSegDone,
         'finalBytes': finalBytes,
+        'phase': phase,
       };
 
   factory DownloadItem.fromJson(Map<String, dynamic> j) {
@@ -489,6 +573,7 @@ class DownloadItem {
       hlsSegDone: (j['hlsSegDone'] as num?)?.toInt() ?? 0,
       hlsAudioSegDone: (j['hlsAudioSegDone'] as num?)?.toInt() ?? 0,
       finalBytes: (j['finalBytes'] as num?)?.toInt() ?? 0,
+      phase: j['phase'] as String?,
     );
   }
 }
@@ -864,6 +949,7 @@ class DownloadManager extends ChangeNotifier {
   void resume(DownloadItem item) {
     item.pauseRequested = false;
     item.error = null;
+    item.phase = null;
     item.status = DlStatus.queued;
     persist();
     notifyListeners();
@@ -877,6 +963,7 @@ class DownloadManager extends ChangeNotifier {
     if (await part.exists()) await part.delete();
     final audio = _audioPartFile(item);
     if (await audio.exists()) await audio.delete();
+    await _deleteHlsSegDirs(item);
     item.segments = [];
     item.totalBytes = -1;
     item.videoBytes = -1;
@@ -885,6 +972,7 @@ class DownloadManager extends ChangeNotifier {
     item.hlsAudioSegDone = 0;
     item.savePath = null;
     item.finalBytes = 0;
+    item.phase = null;
     resume(item);
   }
 
@@ -897,6 +985,7 @@ class DownloadManager extends ChangeNotifier {
     if (await part.exists()) await part.delete();
     final audio = _audioPartFile(item);
     if (await audio.exists()) await audio.delete();
+    await _deleteHlsSegDirs(item);
     if (deleteFile && item.savePath != null) {
       final f = File(item.savePath!);
       if (await f.exists()) await f.delete();
@@ -911,6 +1000,20 @@ class DownloadManager extends ChangeNotifier {
 
   File _audioPartFile(DownloadItem item) =>
       File('${_partFile(item).path}.audio');
+
+  Directory _hlsSegDir(DownloadItem item, {required bool audioStream}) =>
+      Directory(
+        '${audioStream ? _audioPartFile(item).path : _partFile(item).path}.segs',
+      );
+
+  Future<void> _deleteHlsSegDirs(DownloadItem item) async {
+    for (final audio in [false, true]) {
+      final dir = _hlsSegDir(item, audioStream: audio);
+      try {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
 
   Future<String> _uniqueFinalPath(String fileName, [String? dir]) async {
     final base = dir ?? saveDir!.path;
@@ -942,6 +1045,12 @@ class DownloadManager extends ChangeNotifier {
     final host = Uri.tryParse(item.url)?.host.toLowerCase() ?? '';
     final c = HttpClient()
       ..connectionTimeout = const Duration(seconds: 30)
+      // Keep connections warm for parallel segment fetches: one client for
+      // the whole download, enough per-host sockets, no gzip work on
+      // already-compressed media segments.
+      ..maxConnectionsPerHost = 16
+      ..idleTimeout = const Duration(seconds: 60)
+      ..autoUncompress = false
       // googlevideo URLs are issued for a YouTube client; matching its user
       // agent avoids 403s on the media requests. HLS playlists/segments come
       // from the VISIONOS client (tried first for manifests), direct URLs
@@ -1050,6 +1159,7 @@ class DownloadManager extends ChangeNotifier {
     item.status = DlStatus.downloading;
     item.pauseRequested = false;
     item.error = null;
+    item.phase = null;
     notifyListeners();
     _syncDownloadService();
     final client = _newClient(item);
@@ -1110,15 +1220,22 @@ class DownloadManager extends ChangeNotifier {
       if (item.audioUrl != null) {
         await _downloadAudio(item, client);
         if (item.pauseRequested) throw const _Paused();
-        await _muxOrKeepVideo(item, part, finalPath);
+        await _muxOrFail(
+          item,
+          part,
+          finalPath,
+          redownloadAudio: () => _downloadAudio(item, client),
+        );
       } else {
         await _renameOrCopy(part, finalPath);
       }
       await _finishCompleted(item, finalPath);
     } on _Paused {
       item.status = DlStatus.paused;
+      item.phase = null;
       item.speedBps = 0;
     } catch (e) {
+      item.phase = null;
       if (item.pauseRequested) {
         item.status = DlStatus.paused;
       } else {
@@ -1165,50 +1282,103 @@ class DownloadManager extends ChangeNotifier {
     );
     if (item.finalBytes > 0) item.totalBytes = item.finalBytes;
     item.savePath = finalPath;
+    item.phase = null;
+    item.error = null;
     item.status = DlStatus.completed;
     item.speedBps = 0;
     onItemCompleted?.call(item);
   }
 
   /// Mux part (video) + '<part>.audio' into [finalPath] via the platform
-  /// MediaMuxer (streams samples, never loads the file in memory — safe for
-  /// multi-GB downloads). On mux failure, keep the video-only file.
-  Future<void> _muxOrKeepVideo(
+  /// MediaMuxer (streams samples through a large buffer, never loads the
+  /// file in memory — safe for multi-GB downloads, but rewriting ~1 GB
+  /// still takes a while, hence the visible 'merging' phase).
+  ///
+  /// The output must be verified to contain audio. If muxing fails or the
+  /// output has no audio track/samples, the audio part is re-downloaded
+  /// once and muxing retried; if it still fails this throws, leaving the
+  /// parts on disk and the item Failed/resumable — it must NEVER silently
+  /// complete a video-only file when audio was expected (the v1.4.1
+  /// "completed but no sound" bug: the mux error was swallowed, the
+  /// video-only fallback renamed the part, and the error note was hidden
+  /// behind the Completed status).
+  Future<void> _muxOrFail(
     DownloadItem item,
     File part,
-    String finalPath,
-  ) async {
+    String finalPath, {
+    required Future<void> Function() redownloadAudio,
+  }) async {
     final audioPart = _audioPartFile(item);
     // Already finalized (e.g. resumed after mux): output exists, parts gone.
     if (!await part.exists() && await safeFileLength(File(finalPath)) > 0) {
       if (await audioPart.exists()) await audioPart.delete();
       return;
     }
-    var muxed = false;
-    if (await safeFileLength(part) > 0 && await safeFileLength(audioPart) > 0) {
-      try {
-        muxed = await systemChannel.invokeMethod<bool>('muxMp4', {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      MuxResult result;
+      if (await safeFileLength(part) <= 0) {
+        result = const MuxResult(success: false, error: 'Video part missing');
+      } else if (await safeFileLength(audioPart) <= 0) {
+        result = const MuxResult(success: false, error: 'Audio part missing');
+      } else {
+        // Show finalize progress instead of stale 100% download progress.
+        item.phase = 'merging';
+        item.speedBps = 0;
+        persist();
+        notifyListeners();
+        _syncDownloadService();
+        try {
+          result = parseMuxResult(
+            await systemChannel.invokeMethod<Object>('muxMp4', {
               'video': part.path,
               'audio': audioPart.path,
               'output': finalPath,
-            }) ??
-            false;
-      } catch (_) {
-        muxed = false;
+            }),
+          );
+        } catch (e) {
+          result = MuxResult(success: false, error: '$e');
+        } finally {
+          item.phase = null;
+        }
+        if (result.hasAudio && await safeFileLength(File(finalPath)) > 0) {
+          if (await part.exists()) await part.delete();
+          if (await audioPart.exists()) await audioPart.delete();
+          item.error = null;
+          persist();
+          notifyListeners();
+          return;
+        }
+        if (result.success && !result.hasAudio) {
+          result = MuxResult(
+            success: false,
+            videoSamples: result.videoSamples,
+            audioSamples: result.audioSamples,
+            hasAudioTrack: result.hasAudioTrack,
+            error: result.error ?? 'Muxed file has no audio track',
+          );
+        }
       }
-      // Trust the output file, not just the platform reply.
-      if (muxed && await safeFileLength(File(finalPath)) == 0) {
-        muxed = false;
+      // Failure: drop any partial/silent output, surface the reason, and
+      // (once) re-download the audio part before retrying the mux. The
+      // video part is kept either way so resume never re-downloads it.
+      final out = File(finalPath);
+      if (await out.exists()) await out.delete();
+      item.error = muxFailureMessage(result.error);
+      persist();
+      notifyListeners();
+      if (attempt == 0) {
+        if (await audioPart.exists()) await audioPart.delete();
+        item.audioDownloaded = 0;
+        if (item.isHls) {
+          item.hlsAudioSegDone = 0;
+          item.audioBytes = 0;
+        }
+        persist();
+        await redownloadAudio();
+        if (item.pauseRequested) throw const _Paused();
+        continue;
       }
-    }
-    if (muxed) {
-      if (await part.exists()) await part.delete();
-      if (await audioPart.exists()) await audioPart.delete();
-    } else {
-      // Never lose the download: keep the video-only file and say so.
-      await _renameOrCopy(part, finalPath);
-      if (await audioPart.exists()) await audioPart.delete();
-      item.error = 'Audio merge failed; saved video only';
+      throw HttpException(item.error!);
     }
   }
 
@@ -1231,17 +1401,35 @@ class DownloadManager extends ChangeNotifier {
     final part = _partFile(item);
     if (!await part.exists()) {
       await part.create(recursive: true);
-      item.hlsSegDone = 0;
-      item.segments = [];
+    }
+    if (hlsCountersNeedReset(
+      doneCount: item.hlsSegDone,
+      onDiskBytes: await safeFileLength(part),
+    )) {
+      // Counters claim segments done but the part is missing/empty and no
+      // segment files back them up: re-download instead of skipping. (If
+      // segment files exist, _downloadHlsStream reconciles precisely.)
+      final segDir = _hlsSegDir(item, audioStream: false);
+      if (!await segDir.exists()) {
+        item.hlsSegDone = 0;
+        item.segments = [];
+      }
     }
     final audioPart = _audioPartFile(item);
-    if (!await audioPart.exists()) {
-      item.hlsAudioSegDone = 0;
-      item.audioDownloaded = 0;
+    if (!await audioPart.exists() && item.audioUrl != null) {
       // Create it now: the segment loop stats this file, and length() on
       // a missing audio part was failing downloads at 100%.
-      if (item.audioUrl != null) {
-        await audioPart.create(recursive: true);
+      await audioPart.create(recursive: true);
+    }
+    if (hlsCountersNeedReset(
+      doneCount: item.hlsAudioSegDone,
+      onDiskBytes: await safeFileLength(audioPart),
+    )) {
+      final segDir = _hlsSegDir(item, audioStream: true);
+      if (!await segDir.exists()) {
+        item.hlsAudioSegDone = 0;
+        item.audioDownloaded = 0;
+        item.audioBytes = 0;
       }
     }
     // Audio-only HLS: no paired audio and no chosen height; the main
@@ -1249,20 +1437,34 @@ class DownloadManager extends ChangeNotifier {
     final audioOnly = item.audioUrl == null && item.formatHeight == null;
     persist();
 
+    if (!audioOnly && item.audioUrl != null) {
+      // Video and audio streams download concurrently (each with its own
+      // parallel segment workers), then mux. This is the 1DM-style speed
+      // path: neither stream waits for the other.
+      await Future.wait([
+        _downloadHlsStream(item, client, audioStream: false),
+        _downloadHlsStream(item, client, audioStream: true),
+      ]);
+      if (item.pauseRequested) throw const _Paused();
+      item.videoBytes = item.segments.fold(0, (a, s) => a + s.downloaded);
+      item.audioBytes = item.audioDownloaded;
+      final finalPath = await _uniqueFinalPath(item.fileName, item.dirPath);
+      await _muxOrFail(
+        item,
+        part,
+        finalPath,
+        redownloadAudio: () =>
+            _downloadHlsStream(item, client, audioStream: true),
+      );
+      await _finishCompleted(item, finalPath);
+      return;
+    }
     await _downloadHlsStream(item, client, audioStream: false);
     if (item.pauseRequested) throw const _Paused();
     item.videoBytes = item.segments.fold(0, (a, s) => a + s.downloaded);
-
     final finalPath = await _uniqueFinalPath(item.fileName, item.dirPath);
-    if (!audioOnly && item.audioUrl != null) {
-      await _downloadHlsStream(item, client, audioStream: true);
-      if (item.pauseRequested) throw const _Paused();
-      item.audioBytes = item.audioDownloaded;
-      await _muxOrKeepVideo(item, part, finalPath);
-    } else {
-      // No paired audio (or audio-only): the concatenated TS is the file.
-      await _renameOrCopy(part, finalPath);
-    }
+    // No paired audio (or audio-only): the concatenated TS is the file.
+    await _renameOrCopy(part, finalPath);
     await _finishCompleted(item, finalPath);
   }
 
@@ -1322,14 +1524,24 @@ class DownloadManager extends ChangeNotifier {
   }
 
   /// Download one HLS stream (video, paired audio, or audio-only main
-  /// stream) segment by segment, appending to its part file. Resumes by
-  /// segment index: segments before the persisted counter are skipped.
+  /// stream) with parallel segment workers (up to 6, bounded by the
+  /// connections setting). Each segment lands in its own file under
+  /// '<part>.segs' (renamed from .tmp only when complete, so existing
+  /// segment files are resume-safe and skipped), then segments are
+  /// concatenated in order into the part file with 1 MB copy buffers and
+  /// the segment directory is removed. A legacy sequential part file is
+  /// kept as the concatenated prefix. Playlist refresh on 403/410 is
+  /// serialized across workers; stalled segments (no bytes for 30 s)
+  /// time out and retry; up to 10 attempts per segment with backoff.
+  /// Persist/UI updates stay throttled (persist debounces 800 ms, the UI
+  /// timer ticks 500 ms), so parallel workers do not thrash either.
   Future<void> _downloadHlsStream(
     DownloadItem item,
     HttpClient client, {
     required bool audioStream,
   }) async {
     final file = audioStream ? _audioPartFile(item) : _partFile(item);
+    final segDir = _hlsSegDir(item, audioStream: audioStream);
     var playlist = await _fetchHlsPlaylist(
       item,
       client,
@@ -1377,31 +1589,58 @@ class DownloadManager extends ChangeNotifier {
       }
     }
 
-    // Reconcile persisted counters with what is actually on disk.
-    var onDisk = await safeFileLength(file);
-    if (doneCount() == 0 && onDisk > 0) {
+    // Reconcile persisted counters with what is actually on disk: a
+    // concatenated prefix in the part file plus complete segment files.
+    if (!await file.exists()) await file.create(recursive: true);
+    final existingSegs = <int, int>{}; // index -> bytes
+    if (await segDir.exists()) {
+      await for (final e in segDir.list()) {
+        if (e is File) {
+          final idx = hlsSegmentIndex(e.path.split('/').last);
+          if (idx != null && idx < segUrls.length) {
+            final len = await safeFileLength(e);
+            if (len > 0) existingSegs[idx] = len;
+          }
+        }
+      }
+    }
+    var partBytes = await safeFileLength(file);
+    if (doneCount() >= segUrls.length &&
+        partBytes > 0 &&
+        existingSegs.isEmpty) {
+      // Already fully concatenated (e.g. resumed during mux).
+      setStreamBytes(partBytes);
+      persist();
+      return;
+    }
+    var baseCount = hlsBaseSegmentCount(
+      doneCount: doneCount(),
+      segFileCount: existingSegs.length,
+      partBytes: partBytes,
+    );
+    if (baseCount > segUrls.length) {
+      // Playlist shrank vs recorded progress; cannot trust the parts.
+      baseCount = 0;
+      existingSegs.clear();
+      if (await segDir.exists()) await segDir.delete(recursive: true);
+      await file.writeAsBytes(const [], flush: true);
+      partBytes = 0;
+    }
+    if (baseCount == 0 && existingSegs.isEmpty && partBytes > 0) {
       // No completed segment recorded: partial garbage, start clean.
       await file.writeAsBytes(const [], flush: true);
-      onDisk = 0;
-      setStreamBytes(0);
-    } else if (doneCount() > 0 && onDisk == 0) {
-      setDoneCount(0);
-      setStreamBytes(0);
-    } else {
-      setStreamBytes(onDisk);
+      partBytes = 0;
     }
-    if (doneCount() > segUrls.length) {
-      // Playlist shrank vs recorded progress; cannot trust the part file.
-      setDoneCount(0);
-      setStreamBytes(0);
-      await file.writeAsBytes(const [], flush: true);
-      onDisk = 0;
-    }
+    final baseBytes = baseCount > 0 ? partBytes : 0;
+    var completedBytes =
+        baseBytes + existingSegs.values.fold<int>(0, (a, b) => a + b);
+    setDoneCount(baseCount + existingSegs.length);
+    setStreamBytes(completedBytes);
     persist();
 
     void updateEstimate() {
       final done = doneCount();
-      final bytes = streamBytes();
+      final bytes = completedBytes;
       if (done <= 0 || bytes <= 0) return;
       final avgSegBytes = bytes / done;
       final estStreamTotal =
@@ -1418,68 +1657,101 @@ class DownloadManager extends ChangeNotifier {
     }
 
     updateEstimate();
-    if (!await file.exists()) await file.create(recursive: true);
-    var refreshes = 0;
-    while (doneCount() < segUrls.length) {
-      if (item.pauseRequested) throw const _Paused();
-      final index = doneCount();
-      final lengthBefore = await safeFileLength(file);
-      final bytesBefore = streamBytes();
+    final todo = <int>[
+      for (var i = baseCount; i < segUrls.length; i++)
+        if (!existingSegs.containsKey(i)) i,
+    ];
+
+    // Serialized playlist refresh shared by all workers.
+    Future<bool>? refreshing;
+    Future<bool> refreshPlaylist() {
+      refreshing ??= () async {
+        try {
+          if (!await _refreshYouTubeUrl(item, audio: audioStream)) {
+            return false;
+          }
+          playlist = await _fetchHlsPlaylist(
+            item,
+            client,
+            audioStream: audioStream,
+          );
+          segUrls = playlist.urls;
+          return true;
+        } finally {
+          refreshing = null;
+        }
+      }();
+      return refreshing!;
+    }
+
+    Future<void> fetchSegment(int index) async {
+      await segDir.create(recursive: true);
+      final tmp = File('${segDir.path}/${hlsSegmentFileName(index)}.tmp');
+      final dest = File('${segDir.path}/${hlsSegmentFileName(index)}');
       var attempts = 0;
+      var refreshes = 0;
       while (true) {
         attempts++;
+        var written = 0;
         try {
-          final req = await client.getUrl(Uri.parse(segUrls[index]));
-          _applySessionHeaders(req, segUrls[index]);
-          final resp = await req.close();
+          final url = segUrls[index];
+          final req = await client.getUrl(Uri.parse(url));
+          _applySessionHeaders(req, url);
+          final resp = await req.close().timeout(
+                const Duration(seconds: 30),
+              );
           if (resp.statusCode != 200) {
             final code = resp.statusCode;
             await resp.drain<void>().catchError((_) {});
             throw HttpException('HTTP $code');
           }
-          // Stream-append: only stream chunks are ever in memory.
-          final sink = file.openWrite(mode: FileMode.append);
+          final sink = tmp.openWrite();
           try {
-            await for (final chunk in resp) {
+            // Stall timeout: no bytes for 30 s means a dead connection;
+            // abort and retry instead of hanging at low speed.
+            await for (final chunk
+                in resp.timeout(const Duration(seconds: 30))) {
               if (item.pauseRequested) throw const _Paused();
               await limiter.acquire(chunk.length);
               if (item.pauseRequested) throw const _Paused();
               sink.add(chunk);
+              written += chunk.length;
               setStreamBytes(streamBytes() + chunk.length);
             }
             await sink.flush();
           } finally {
             await sink.close();
           }
-          break; // segment complete
-        } catch (e) {
-          // Roll back any partial segment bytes so resume stays exact.
-          setStreamBytes(bytesBefore);
-          final raf = await file.open(mode: FileMode.append);
-          try {
-            await raf.truncate(lengthBefore);
-          } finally {
-            await raf.close();
+          if (written <= 0) {
+            throw const HttpException('Empty HLS segment');
           }
+          // Atomic publish: only complete segments exist as seg_<index>.
+          if (await dest.exists()) await dest.delete();
+          await tmp.rename(dest.path);
+          completedBytes += written;
+          setDoneCount(doneCount() + 1);
+          updateEstimate();
+          persist(); // debounced; resume survives app kill / pause
+          return;
+        } catch (e) {
+          // Roll back partial progress; the .tmp never counts as done.
+          setStreamBytes(streamBytes() - written);
+          try {
+            if (await tmp.exists()) await tmp.delete();
+          } catch (_) {}
           if (e is _Paused || item.pauseRequested) throw const _Paused();
           final code = e is HttpException
               ? int.tryParse(e.message.replaceAll('HTTP ', ''))
               : null;
           if (code == 403 || code == 410) {
-            // Segment/playlist URL expired: refresh the playlist and
-            // continue at the same index. No low cap (multi-GB safe),
-            // backoff capped at 30 s.
+            // Segment/playlist URL expired: refresh once (shared across
+            // workers) and retry at the same index. No low cap
+            // (multi-GB safe), backoff capped at 30 s.
             refreshes++;
             final backoffMs = min(30000, 500 << min(refreshes, 6));
             await Future.delayed(Duration(milliseconds: backoffMs));
             if (item.pauseRequested) throw const _Paused();
-            if (await _refreshYouTubeUrl(item, audio: audioStream)) {
-              playlist = await _fetchHlsPlaylist(
-                item,
-                client,
-                audioStream: audioStream,
-              );
-              segUrls = playlist.urls;
+            if (await refreshPlaylist()) {
               if (index >= segUrls.length) {
                 throw const HttpException(
                   'HLS playlist changed during download',
@@ -1498,15 +1770,65 @@ class DownloadManager extends ChangeNotifier {
           if (item.pauseRequested) throw const _Paused();
         }
       }
-      setDoneCount(index + 1);
-      updateEstimate();
-      persist(); // per segment: resume survives app kill / pause
+    }
+
+    var nextTodo = 0;
+    Future<void> worker() async {
+      while (true) {
+        if (item.pauseRequested) throw const _Paused();
+        if (nextTodo >= todo.length) return;
+        final index = todo[nextTodo++];
+        await fetchSegment(index);
+      }
+    }
+
+    final workers = item.connections.clamp(1, 6).toInt();
+    await Future.wait([
+      for (var i = 0; i < min(workers, max(1, todo.length)); i++) worker(),
+    ]);
+    if (item.pauseRequested) throw const _Paused();
+
+    // Concatenate prefix + segment files in order into the part file via
+    // a temp file + rename, so a kill mid-concat simply re-concatenates
+    // on resume (segment files are only deleted after the rename).
+    if (todo.isNotEmpty || existingSegs.isNotEmpty) {
+      final concatTmp = File('${file.path}.concat.tmp');
+      final out = await concatTmp.open(mode: FileMode.write);
+      try {
+        Future<void> copyInto(File src) async {
+          final raf = await src.open();
+          try {
+            final buf = Uint8List(1024 * 1024);
+            while (true) {
+              final n = await raf.readInto(buf);
+              if (n <= 0) break;
+              await out.writeFrom(buf, 0, n);
+            }
+          } finally {
+            await raf.close();
+          }
+        }
+
+        if (baseCount > 0) await copyInto(file);
+        for (var i = baseCount; i < segUrls.length; i++) {
+          await copyInto(File('${segDir.path}/${hlsSegmentFileName(i)}'));
+        }
+        await out.flush();
+      } finally {
+        await out.close();
+      }
+      if (await file.exists()) await file.delete();
+      await concatTmp.rename(file.path);
+      if (await segDir.exists()) await segDir.delete(recursive: true);
     }
     // Stream finished: record its actual size.
+    final actual = await safeFileLength(file);
+    setDoneCount(segUrls.length);
+    setStreamBytes(actual);
     if (audioStream) {
-      item.audioBytes = streamBytes();
+      item.audioBytes = actual;
     } else {
-      item.videoBytes = streamBytes();
+      item.videoBytes = actual;
     }
     persist();
   }
@@ -2125,11 +2447,14 @@ class DownloadTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final statusText = manager.t(item.status.name);
+    final merging =
+        item.phase == 'merging' && item.status == DlStatus.downloading;
+    final statusText =
+        merging ? manager.t('merging') : manager.t(item.status.name);
     final sizeText = item.totalBytes > 0
         ? '${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}'
         : formatBytes(item.downloadedBytes);
-    final extra = item.status == DlStatus.downloading
+    final extra = item.status == DlStatus.downloading && !merging
         ? ' • ${formatSpeed(item.speedBps)} • ETA ${formatEta(item.totalBytes - item.downloadedBytes, item.speedBps)}'
         : '';
     return Card(
