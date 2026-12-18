@@ -55,10 +55,11 @@ jobs:
           if "jitpack.io" not in s:
               s += (
                   "\ndependencyResolutionManagement {\n"
-                  "    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n"
+                  "    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)\n"
                   "    repositories {\n"
                   "        google()\n"
                   "        mavenCentral()\n"
+                  "        maven { url = uri(\"https://storage.googleapis.com/download.flutter.io\") }\n"
                   "        maven { url = uri(\"https://jitpack.io\") }\n"
                   "    }\n"
                   "}\n"
