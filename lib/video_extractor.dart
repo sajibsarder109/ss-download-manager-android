@@ -58,6 +58,11 @@ class VideoInfo {
   final String source; // YouTube / Facebook / Web
   final List<VideoFormat> formats;
 
+  /// Video duration in seconds when known (YouTube lengthSeconds), else 0.
+  /// Used to estimate format sizes (bitrate x duration) for the quality
+  /// picker and the pre-download free-storage check.
+  final int durationSeconds;
+
   /// Original page URL the formats came from. Kept so the download engine
   /// can re-fetch fresh media URLs when a googlevideo URL starts returning
   /// HTTP 403 after its per-URL byte budget is exhausted.
@@ -67,7 +72,23 @@ class VideoInfo {
     required this.source,
     required this.formats,
     this.pageUrl = '',
+    this.durationSeconds = 0,
   });
+}
+
+/// Best-known size of [format] in bytes: the exact size when the source
+/// provided one, else an estimate from bitrate x duration (HLS variant
+/// BANDWIDTH already includes its paired audio rendition). Null when
+/// neither is available.
+int? estimateFormatBytes(VideoFormat format, int durationSeconds) {
+  if (format.sizeBytes != null && format.sizeBytes! > 0) {
+    return format.sizeBytes;
+  }
+  final bitrate = format.bitrate;
+  if (bitrate != null && bitrate > 0 && durationSeconds > 0) {
+    return (bitrate * durationSeconds / 8).round();
+  }
+  return null;
 }
 
 /// Pick the format matching a previously chosen quality from a freshly
@@ -202,6 +223,8 @@ VideoInfo parseYouTubePlayerResponse(
 }) {
   final details = json['videoDetails'] as Map<String, dynamic>?;
   final title = (details?['title'] as String?)?.trim();
+  final durationSeconds =
+      int.tryParse('${details?['lengthSeconds'] ?? ''}') ?? 0;
   final playability = json['playabilityStatus'] as Map<String, dynamic>?;
   final status = playability?['status'] as String?;
   final streaming = json['streamingData'] as Map<String, dynamic>?;
@@ -367,6 +390,7 @@ VideoInfo parseYouTubePlayerResponse(
     source: 'YouTube',
     formats: formats,
     pageUrl: pageUrl,
+    durationSeconds: durationSeconds,
   );
 }
 
@@ -406,6 +430,7 @@ VideoInfo? parseHlsMaster(
   required String title,
   required String pageUrl,
   String baseUrl = '',
+  int durationSeconds = 0,
 }) {
   final lines = master.split('\n').map((l) => l.trim()).toList();
   // Audio renditions: GROUP-ID -> (playlist URI, quality score). EXT-X-MEDIA
@@ -493,6 +518,7 @@ VideoInfo? parseHlsMaster(
     source: 'YouTube',
     formats: formats,
     pageUrl: pageUrl,
+    durationSeconds: durationSeconds,
   );
 }
 
@@ -630,6 +656,8 @@ Future<VideoInfo> fetchYouTube(String url) async {
             title: (details?['title'] as String?)?.trim() ?? '',
             pageUrl: url,
             baseUrl: hlsUrl,
+            durationSeconds:
+                int.tryParse('${details?['lengthSeconds'] ?? ''}') ?? 0,
           );
           if (info != null) return info;
         } catch (_) {

@@ -48,6 +48,23 @@ String formatEta(int remainingBytes, double bps) {
   return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
 }
 
+/// Free bytes that must be available before (re)starting a download of
+/// [totalBytes] (exact or estimated final size). When video+audio are
+/// downloaded as separate parts and then muxed, the parts and the muxed
+/// output coexist briefly, so ~2.2x the final size must be free (a 6 GB
+/// video needs ~13 GB). Bytes already on disk count towards the parts, so
+/// they are subtracted. Returns 0 when the size is unknown (check skipped).
+int neededFreeBytes({
+  required int totalBytes,
+  required bool muxing,
+  required int alreadyDownloaded,
+}) {
+  if (totalBytes <= 0) return 0;
+  final needed = muxing ? (totalBytes * 2.2).ceil() : totalBytes;
+  final remaining = needed - alreadyDownloaded;
+  return remaining > 0 ? remaining : 0;
+}
+
 const Map<String, List<String>> kCategoryExts = {
   'Video': ['mp4', 'mkv', 'webm', 'avi', 'mov', 'm4v', '3gp', 'ts', 'm3u8'],
   'Music': ['mp3', 'm4a', 'aac', 'ogg', 'flac', 'wav', 'opus'],
@@ -322,6 +339,8 @@ class DownloadItem {
   int audioBytes; // expected audio size, 0 unknown/none
   int audioDownloaded = 0;
   int videoBytes; // size of the main (video) stream alone, -1 unknown
+  int estimatedBytes; // estimated final size (bitrate x duration), 0 unknown
+  int formatBitrate; // chosen format bitrate (bps), 0 unknown; HLS estimate
   bool isHls; // url/audioUrl are HLS playlists; download TS segments
   int hlsSegDone; // HLS video (or audio-only) segments already on disk
   int hlsAudioSegDone; // HLS paired-audio segments already on disk
@@ -356,6 +375,8 @@ class DownloadItem {
     this.audioBytes = 0,
     this.audioDownloaded = 0,
     this.videoBytes = -1,
+    this.estimatedBytes = 0,
+    this.formatBitrate = 0,
     this.isHls = false,
     this.hlsSegDone = 0,
     this.hlsAudioSegDone = 0,
@@ -396,6 +417,8 @@ class DownloadItem {
     'audioBytes': audioBytes,
     'audioDownloaded': audioDownloaded,
     'videoBytes': videoBytes,
+    'estimatedBytes': estimatedBytes,
+    'formatBitrate': formatBitrate,
     'isHls': isHls,
     'hlsSegDone': hlsSegDone,
     'hlsAudioSegDone': hlsAudioSegDone,
@@ -429,6 +452,8 @@ class DownloadItem {
       audioBytes: (j['audioBytes'] as num?)?.toInt() ?? 0,
       audioDownloaded: (j['audioDownloaded'] as num?)?.toInt() ?? 0,
       videoBytes: (j['videoBytes'] as num?)?.toInt() ?? -1,
+      estimatedBytes: (j['estimatedBytes'] as num?)?.toInt() ?? 0,
+      formatBitrate: (j['formatBitrate'] as num?)?.toInt() ?? 0,
       isHls: j['isHls'] as bool? ?? false,
       hlsSegDone: (j['hlsSegDone'] as num?)?.toInt() ?? 0,
       hlsAudioSegDone: (j['hlsAudioSegDone'] as num?)?.toInt() ?? 0,
@@ -483,6 +508,13 @@ class DownloadManager extends ChangeNotifier {
   Timer? _persistTimer;
   Timer? _uiTimer;
 
+  // Foreground-service state (background downloads): started when the
+  // first download becomes active, updated throttled, stopped when none
+  // remain. All platform calls are best-effort (try/catch).
+  bool _serviceRunning = false;
+  bool _notifPermissionRequested = false;
+  DateTime _lastServiceUpdate = DateTime.fromMillisecondsSinceEpoch(0);
+
   String t(String key) =>
       kStrings[language]?[key] ?? kStrings['en']![key] ?? key;
 
@@ -530,6 +562,7 @@ class DownloadManager extends ChangeNotifier {
         }
       }
       if (any) notifyListeners();
+      _syncDownloadService();
       if (wifiBlocked) _pump();
     });
     notifyListeners();
@@ -568,11 +601,16 @@ class DownloadManager extends ChangeNotifier {
     String? sourceUrl,
     int? formatHeight,
     bool isHls = false,
+    int estimatedBytes = 0,
+    int formatBitrate = 0,
   }) {
     final item = DownloadItem(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       url: url,
       fileName: sanitizeFileName(fileName ?? fileNameFromUrl(url)),
+      // Estimated total up front so progress/storage checks work before
+      // the probe / first HLS segments refine it.
+      totalBytes: estimatedBytes > 0 ? estimatedBytes : -1,
       createdAt: DateTime.now().millisecondsSinceEpoch,
       connections: connections,
       dirPath: saveDir?.path,
@@ -581,12 +619,103 @@ class DownloadManager extends ChangeNotifier {
       sourceUrl: sourceUrl,
       formatHeight: formatHeight,
       isHls: isHls,
+      estimatedBytes: estimatedBytes,
+      formatBitrate: formatBitrate,
     );
     items.insert(0, item);
     persist();
     notifyListeners();
     _pump();
     return item;
+  }
+
+  /// Keep the Android foreground service in step with active downloads so
+  /// multi-GB downloads are not killed when the app is backgrounded (the
+  /// service also holds a partial wake lock). Starts on the first active
+  /// download, updates the notification at most every ~2 s, stops when no
+  /// download is active. Fire-and-forget; failures never affect downloads.
+  void _syncDownloadService() {
+    final active = items
+        .where((i) => i.status == DlStatus.downloading)
+        .toList();
+    if (active.isEmpty) {
+      if (_serviceRunning) {
+        _serviceRunning = false;
+        systemChannel
+            .invokeMethod<bool>('stopDownloadService')
+            .catchError((_) => false);
+      }
+      return;
+    }
+    final now = DateTime.now();
+    final first = active.first;
+    final percent = first.totalBytes > 0
+        ? (first.progress * 100).round().clamp(0, 100)
+        : -1;
+    final label = active.length == 1
+        ? first.fileName
+        : '${active.length} downloads';
+    final text =
+        '$label • ${formatSpeed(totalSpeed)}'
+        '${percent >= 0 ? ' • $percent%' : ''}';
+    if (!_serviceRunning) {
+      _serviceRunning = true;
+      _lastServiceUpdate = now;
+      () async {
+        try {
+          if (!_notifPermissionRequested) {
+            _notifPermissionRequested = true;
+            await systemChannel.invokeMethod<bool>(
+              'requestNotificationPermission',
+            );
+          }
+          await systemChannel.invokeMethod<bool>('startDownloadService', {
+            'text': text,
+            'percent': percent,
+          });
+        } catch (_) {
+          _serviceRunning = false;
+        }
+      }();
+    } else if (now.difference(_lastServiceUpdate).inMilliseconds >= 2000) {
+      _lastServiceUpdate = now;
+      systemChannel
+          .invokeMethod<bool>('updateDownloadService', {
+            'text': text,
+            'percent': percent,
+          })
+          .catchError((_) => false);
+    }
+  }
+
+  /// Fail fast when there is clearly not enough free storage, instead of
+  /// dying hours into a multi-GB download (muxing briefly needs ~2.2x the
+  /// final size). Skipped when the size or the free space is unknown.
+  Future<void> _checkStorage(DownloadItem item) async {
+    final total = max(item.totalBytes, item.estimatedBytes);
+    final needed = neededFreeBytes(
+      totalBytes: total,
+      muxing: item.audioUrl != null,
+      alreadyDownloaded: item.downloadedBytes,
+    );
+    if (needed <= 0) return;
+    int? free;
+    try {
+      free = await systemChannel.invokeMethod<int>('freeSpaceBytes', {
+        'path': item.dirPath ?? saveDir?.path ?? '',
+      });
+    } catch (_) {
+      return; // platform without the method: never block the download
+    }
+    if (free == null || free <= 0) return;
+    if (free < needed) {
+      throw _StorageFull(
+        'Not enough storage: need about ${formatBytes(needed)} free, '
+        'only ${formatBytes(free)} available. / '
+        'জায়গা কম: প্রায় ${formatBytes(needed)} খালি লাগবে, '
+        'আছে ${formatBytes(free)}।',
+      );
+    }
   }
 
   bool _pumping = false;
@@ -647,6 +776,7 @@ class DownloadManager extends ChangeNotifier {
       item.status = DlStatus.paused;
       persist();
       notifyListeners();
+      _syncDownloadService();
     }
   }
 
@@ -824,8 +954,12 @@ class DownloadManager extends ChangeNotifier {
     item.pauseRequested = false;
     item.error = null;
     notifyListeners();
+    _syncDownloadService();
     final client = _newClient(item);
     try {
+      // Fail fast on storage using the estimate, before any bytes move.
+      await _checkStorage(item);
+      if (item.pauseRequested) throw const _Paused();
       if (item.isHls) {
         await _runHls(item, client);
         return;
@@ -835,6 +969,9 @@ class DownloadManager extends ChangeNotifier {
         acceptRanges = await _probe(item, client);
         if (item.pauseRequested) throw const _Paused();
         _buildSegments(item, acceptRanges);
+        // Re-check with the exact probed size before preallocating.
+        await _checkStorage(item);
+        if (item.pauseRequested) throw const _Paused();
       }
       if (item.videoBytes <= 0 && item.totalBytes > 0) {
         // Resumed item from before videoBytes existed.
@@ -900,6 +1037,7 @@ class DownloadManager extends ChangeNotifier {
       item.activeClient = null;
       persist();
       notifyListeners();
+      _syncDownloadService();
       _pump();
     }
   }
@@ -996,7 +1134,7 @@ class DownloadManager extends ChangeNotifier {
   /// refreshed from the source page and retried with backoff, without a low
   /// cap (a multi-GB download may outlive many playlist URLs); other errors
   /// retry up to 10 times with exponential backoff.
-  Future<List<String>> _fetchHlsPlaylist(
+  Future<({List<String> urls, double durationSeconds})> _fetchHlsPlaylist(
     DownloadItem item,
     HttpClient client, {
     required bool audioStream,
@@ -1014,11 +1152,11 @@ class DownloadManager extends ChangeNotifier {
           throw HttpException('HTTP $code');
         }
         final body = await resp.transform(utf8.decoder).join();
-        final segments = parseHlsSegments(body, baseUrl: playlistUrl).urls;
-        if (segments.isEmpty) {
+        final parsed = parseHlsSegments(body, baseUrl: playlistUrl);
+        if (parsed.urls.isEmpty) {
           throw const HttpException('HLS playlist has no segments');
         }
-        return segments;
+        return parsed;
       } on _Paused {
         rethrow;
       } catch (e) {
@@ -1055,11 +1193,26 @@ class DownloadManager extends ChangeNotifier {
     required bool audioStream,
   }) async {
     final file = audioStream ? _audioPartFile(item) : _partFile(item);
-    var segUrls = await _fetchHlsPlaylist(
+    var playlist = await _fetchHlsPlaylist(
       item,
       client,
       audioStream: audioStream,
     );
+    var segUrls = playlist.urls;
+    if (!audioStream) {
+      // Estimate the final size from bitrate x playlist duration when the
+      // picker could not, then re-check storage before segments download.
+      if (item.estimatedBytes <= 0 &&
+          item.formatBitrate > 0 &&
+          playlist.durationSeconds > 0) {
+        item.estimatedBytes =
+            (item.formatBitrate * playlist.durationSeconds / 8).round();
+        if (item.totalBytes <= 0) item.totalBytes = item.estimatedBytes;
+        persist();
+      }
+      await _checkStorage(item);
+      if (item.pauseRequested) throw const _Paused();
+    }
 
     int doneCount() => audioStream ? item.hlsAudioSegDone : item.hlsSegDone;
     void setDoneCount(int v) {
@@ -1182,11 +1335,12 @@ class DownloadManager extends ChangeNotifier {
             await Future.delayed(Duration(milliseconds: backoffMs));
             if (item.pauseRequested) throw const _Paused();
             if (await _refreshYouTubeUrl(item, audio: audioStream)) {
-              segUrls = await _fetchHlsPlaylist(
+              playlist = await _fetchHlsPlaylist(
                 item,
                 client,
                 audioStream: audioStream,
               );
+              segUrls = playlist.urls;
               if (index >= segUrls.length) {
                 throw const HttpException(
                   'HLS playlist changed during download',
@@ -1480,6 +1634,14 @@ class DownloadManager extends ChangeNotifier {
 
 class _Paused implements Exception {
   const _Paused();
+}
+
+/// Pre-download free-storage check failed; message is shown as-is.
+class _StorageFull implements Exception {
+  final String message;
+  const _StorageFull(this.message);
+  @override
+  String toString() => message;
 }
 
 // ---------------------------------------------------------------------------
@@ -2168,9 +2330,13 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
                       f.audioOnly ? Icons.audiotrack : Icons.videocam,
                     ),
                     title: Text(f.label),
-                    subtitle: f.sizeBytes != null
-                        ? Text(formatBytes(f.sizeBytes!))
-                        : null,
+                    subtitle: () {
+                      final exact = f.sizeBytes;
+                      final est = estimateFormatBytes(f, info.durationSeconds);
+                      if (exact != null) return Text(formatBytes(exact));
+                      if (est != null) return Text('~${formatBytes(est)}');
+                      return null;
+                    }(),
                     onTap: () => Navigator.pop(ctx, f),
                   ),
               ],
@@ -2195,6 +2361,8 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
         sourceUrl: info.pageUrl.isEmpty ? null : info.pageUrl,
         formatHeight: chosen.height,
         isHls: chosen.isHls,
+        estimatedBytes: estimateFormatBytes(chosen, info.durationSeconds) ?? 0,
+        formatBitrate: chosen.bitrate ?? 0,
       );
       if (mounted) Navigator.pop(context);
     } catch (e) {
@@ -2553,9 +2721,13 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
               ListTile(
                 leading: Icon(f.audioOnly ? Icons.audiotrack : Icons.videocam),
                 title: Text(f.label),
-                subtitle: f.sizeBytes != null
-                    ? Text(formatBytes(f.sizeBytes!))
-                    : null,
+                subtitle: () {
+                  final exact = f.sizeBytes;
+                  final est = estimateFormatBytes(f, info.durationSeconds);
+                  if (exact != null) return Text(formatBytes(exact));
+                  if (est != null) return Text('~${formatBytes(est)}');
+                  return null;
+                }(),
                 onTap: () => Navigator.pop(ctx, f),
               ),
           ],
@@ -2578,6 +2750,8 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
       sourceUrl: info.pageUrl.isEmpty ? null : info.pageUrl,
       formatHeight: chosen.height,
       isHls: chosen.isHls,
+      estimatedBytes: estimateFormatBytes(chosen, info.durationSeconds) ?? 0,
+      formatBitrate: chosen.bitrate ?? 0,
     );
   }
 }
