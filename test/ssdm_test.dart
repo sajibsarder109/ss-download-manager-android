@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ss_download_manager/main.dart';
@@ -245,18 +246,18 @@ void main() {
     });
     test('matchFormat picks same height, closest fallback, best audio', () {
       VideoFormat v(int h) => VideoFormat(
-        label: '${h}p',
-        url: 'https://gv.example/$h',
-        height: h,
-        container: 'mp4',
-      );
+            label: '${h}p',
+            url: 'https://gv.example/$h',
+            height: h,
+            container: 'mp4',
+          );
       VideoFormat a(int kbps) => VideoFormat(
-        label: 'Audio $kbps',
-        url: 'https://gv.example/a$kbps',
-        bitrate: kbps * 1000,
-        container: 'm4a',
-        audioOnly: true,
-      );
+            label: 'Audio $kbps',
+            url: 'https://gv.example/a$kbps',
+            bitrate: kbps * 1000,
+            container: 'm4a',
+            audioOnly: true,
+          );
       final formats = [v(1080), v(720), v(360), a(64), a(128)];
       // Same height wins.
       expect(
@@ -353,8 +354,7 @@ https://gv.example/seg2.ts
       expect(parsed.durationSeconds, closeTo(12.5, 0.001));
     });
     test('parseGenericHtml finds mp4/m3u8', () {
-      const html =
-          '<video src="https://cdn.example/a.mp4"></video>'
+      const html = '<video src="https://cdn.example/a.mp4"></video>'
           '<script>var u="https://cdn.example/b.m3u8?tok=1";</script>';
       final formats = parseGenericHtml(html);
       expect(formats.length, 2);
@@ -522,6 +522,39 @@ https://gv.example/seg2.ts
       expect(info.formats.last.audioOnly, isTrue);
       expect(info.durationSeconds, 7200);
       expect(parseNewPipeResult({}, pageUrl: 'x'), isNull);
+    });
+  });
+
+  group('finalize helpers', () {
+    test('safeFileLength returns 0 for missing file, size for real', () async {
+      expect(await safeFileLength(File('/nonexistent/ssdm/x.part')), 0);
+      final f = File(
+        '${Directory.systemTemp.path}/ssdm_safe_len_test.bin',
+      );
+      await f.writeAsBytes([1, 2, 3, 4, 5]);
+      expect(await safeFileLength(f), 5);
+      await f.delete();
+      expect(await safeFileLength(f), 0);
+    });
+    test('chooseFinalBytes prefers actual, falls back to known', () {
+      expect(chooseFinalBytes(actualBytes: 900, knownBytes: 890), 900);
+      expect(chooseFinalBytes(actualBytes: 0, knownBytes: 890), 890);
+    });
+    test('completed item reports finalBytes as downloaded', () {
+      final item = DownloadItem(
+        id: 'x',
+        url: 'https://example.com/v.mp4',
+        fileName: 'v.mp4',
+        createdAt: 0,
+        totalBytes: 100,
+        segments: [Segment(0, 99, 80)],
+        audioDownloaded: 10,
+      );
+      expect(item.downloadedBytes, 90);
+      item.finalBytes = 95;
+      expect(item.downloadedBytes, 95);
+      final round = DownloadItem.fromJson(item.toJson());
+      expect(round.finalBytes, 95);
     });
   });
 }
