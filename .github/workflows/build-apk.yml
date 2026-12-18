@@ -43,6 +43,56 @@ jobs:
           sed -i -E 's/minSdk = flutter\.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter\.minSdkVersion/minSdkVersion 24/' regen/android/app/build.gradle.kts regen/android/app/build.gradle 2>/dev/null || true
           grep -rn "minSdk" regen/android/app/build.gradle* || true
 
+      - name: Add NewPipeExtractor dependency (JitPack + desugaring)
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, sys
+
+          # JitPack repo for NewPipeExtractor (dependencyResolutionManagement
+          # is absent from the Flutter template, so add the whole block).
+          settings = pathlib.Path("regen/android/settings.gradle.kts")
+          s = settings.read_text()
+          if "jitpack.io" not in s:
+              s += (
+                  "\ndependencyResolutionManagement {\n"
+                  "    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n"
+                  "    repositories {\n"
+                  "        google()\n"
+                  "        mavenCentral()\n"
+                  "        maven { url = uri(\"https://jitpack.io\") }\n"
+                  "    }\n"
+                  "}\n"
+              )
+              settings.write_text(s)
+          if "jitpack.io" not in settings.read_text():
+              sys.exit("ERROR: JitPack repo not added to settings.gradle.kts")
+
+          app = pathlib.Path("regen/android/app/build.gradle.kts")
+          s = app.read_text()
+          # minSdk 24 < 33: NewPipeExtractor requires core library
+          # desugaring with the desugar_jdk_libs_nio artifact.
+          if "isCoreLibraryDesugaringEnabled" not in s:
+              s2 = s.replace(
+                  "    compileOptions {",
+                  "    compileOptions {\n        isCoreLibraryDesugaringEnabled = true",
+                  1,
+              )
+              if s2 == s:
+                  sys.exit("ERROR: compileOptions block not found")
+              s = s2
+          if "NewPipeExtractor" not in s:
+              s += (
+                  "\ndependencies {\n"
+                  "    implementation(\"com.github.teamnewpipe:NewPipeExtractor:v0.26.5\")\n"
+                  "    coreLibraryDesugaring(\"com.android.tools:desugar_jdk_libs_nio:2.1.4\")\n"
+                  "}\n"
+              )
+          app.write_text(s)
+          if "NewPipeExtractor:v0.26.5" not in app.read_text():
+              sys.exit("ERROR: NewPipeExtractor dependency not added")
+          print("NewPipeExtractor dependency configured")
+          PYEOF
+
       - name: Configure release signing (stable keystore)
         env:
           SSDM_KEYSTORE_PASSWORD: 4TeN0f8R5Z7xIMj8pQ7BcBiJ
