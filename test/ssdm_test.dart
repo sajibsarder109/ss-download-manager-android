@@ -83,6 +83,7 @@ void main() {
       expect(info.title, 'Test Video');
       expect(info.formats.length, 2);
       expect(info.formats.first.label, contains('720p'));
+      expect(info.formats.first.label, contains('may stop (no HLS)'));
       expect(info.formats.first.hasAudio, isTrue);
       expect(info.formats.last.audioOnly, isTrue);
     });
@@ -144,14 +145,29 @@ void main() {
       final videos = info.formats.where((f) => !f.audioOnly).toList();
       // WEBM 1080p hidden because MP4 1080p exists.
       expect(videos.length, 2);
-      expect(videos.first.label, '1080p • MP4 • with audio');
+      // Adaptive (non-HLS) labels warn they may stop partway (403 budget).
+      expect(
+        videos.first.label,
+        '1080p • MP4 • with audio • may stop (no HLS)',
+      );
       expect(videos.first.hasAudio, isTrue);
       expect(videos.first.audioUrl, 'https://rr.example/audioBest');
       expect(videos.first.audioSizeBytes, 3000000);
       expect(videos.first.sizeBytes, 23000000);
-      expect(videos.last.label, '360p • MP4 • with audio');
+      expect(videos.last.label, '360p • MP4 • with audio • may stop (no HLS)');
       // No "no audio" entries remain; audio-only keeps best per container.
       expect(info.formats.any((f) => f.label.contains('no audio')), isFalse);
+      // Every adaptive video label carries the warning; audio labels don't.
+      expect(
+        videos.every((f) => f.label.endsWith('may stop (no HLS)')),
+        isTrue,
+      );
+      expect(
+        info.formats
+            .where((f) => f.audioOnly)
+            .every((f) => !f.label.contains('may stop')),
+        isTrue,
+      );
       final audios = info.formats.where((f) => f.audioOnly).toList();
       expect(audios.length, 2);
       expect(
