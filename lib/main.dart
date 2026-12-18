@@ -65,6 +65,22 @@ int neededFreeBytes({
   return remaining > 0 ? remaining : 0;
 }
 
+/// Length of [file], or 0 when it does not exist / cannot be stat'ed.
+/// File.length() throws PathNotFoundException on a missing file, which
+/// must never fail a download that already reached 100%.
+Future<int> safeFileLength(File file) async {
+  try {
+    return await file.exists() ? await file.length() : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+/// Bytes to record for a completed item: the actual final file size when
+/// it exists, otherwise the known downloaded total.
+int chooseFinalBytes({required int actualBytes, required int knownBytes}) =>
+    actualBytes > 0 ? actualBytes : knownBytes;
+
 const Map<String, List<String>> kCategoryExts = {
   'Video': ['mp4', 'mkv', 'webm', 'avi', 'mov', 'm4v', '3gp', 'ts', 'm3u8'],
   'Music': ['mp3', 'm4a', 'aac', 'ogg', 'flac', 'wav', 'opus'],
@@ -75,9 +91,8 @@ const Map<String, List<String>> kCategoryExts = {
 };
 
 String categoryForFile(String fileName) {
-  final ext = fileName.contains('.')
-      ? fileName.split('.').last.toLowerCase()
-      : '';
+  final ext =
+      fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '';
   for (final e in kCategoryExts.entries) {
     if (e.value.contains(ext)) return e.key;
   }
@@ -226,7 +241,8 @@ const Map<String, Map<String, String>> kStrings = {
     'wifiOnly': 'Wi-Fi only downloads',
     'folderName': 'Download folder name',
     'torrentTitle': 'Torrent / magnet link',
-    'torrentBody': 'SSDM does not have a built-in torrent engine yet (planned). Open this link in an installed torrent app?',
+    'torrentBody':
+        'SSDM does not have a built-in torrent engine yet (planned). Open this link in an installed torrent app?',
     'openTorrentApp': 'Open torrent app',
     'downloadTorrentFile': 'Download .torrent file',
     'detectedMedia': 'Detected media',
@@ -303,7 +319,8 @@ const Map<String, Map<String, String>> kStrings = {
     'wifiOnly': 'শুধু Wi-Fi-তে ডাউনলোড',
     'folderName': 'ডাউনলোড ফোল্ডারের নাম',
     'torrentTitle': 'টরেন্ট / ম্যাগনেট লিংক',
-    'torrentBody': 'SSDM-এ এখনো বিল্ট-ইন টরেন্ট ইঞ্জিন নেই (পরিকল্পনায় আছে)। ইনস্টল করা টরেন্ট অ্যাপে খুলবেন?',
+    'torrentBody':
+        'SSDM-এ এখনো বিল্ট-ইন টরেন্ট ইঞ্জিন নেই (পরিকল্পনায় আছে)। ইনস্টল করা টরেন্ট অ্যাপে খুলবেন?',
     'openTorrentApp': 'টরেন্ট অ্যাপ খুলুন',
     'downloadTorrentFile': '.torrent ফাইল ডাউনলোড',
     'detectedMedia': 'পাওয়া মিডিয়া',
@@ -354,6 +371,7 @@ class DownloadItem {
   bool isHls; // url/audioUrl are HLS playlists; download TS segments
   int hlsSegDone; // HLS video (or audio-only) segments already on disk
   int hlsAudioSegDone; // HLS paired-audio segments already on disk
+  int finalBytes; // actual final file size once completed, 0 before
   List<Segment> segments;
   DlStatus status;
   String? error;
@@ -390,10 +408,12 @@ class DownloadItem {
     this.isHls = false,
     this.hlsSegDone = 0,
     this.hlsAudioSegDone = 0,
+    this.finalBytes = 0,
   }) : segments = segments ?? [];
 
-  int get downloadedBytes =>
-      segments.fold(0, (a, s) => a + s.downloaded) + audioDownloaded;
+  int get downloadedBytes => finalBytes > 0
+      ? finalBytes
+      : segments.fold(0, (a, s) => a + s.downloaded) + audioDownloaded;
   double get progress =>
       totalBytes > 0 ? (downloadedBytes / totalBytes).clamp(0, 1) : 0;
   String get category => categoryForFile(fileName);
@@ -410,29 +430,30 @@ class DownloadItem {
   }
 
   Map<String, dynamic> toJson() => {
-    'id': id,
-    'url': url,
-    'fileName': fileName,
-    'totalBytes': totalBytes,
-    'segments': segments.map((s) => s.toJson()).toList(),
-    'status': status.name,
-    'error': error,
-    'savePath': savePath,
-    'dirPath': dirPath,
-    'createdAt': createdAt,
-    'connections': connections,
-    'audioUrl': audioUrl,
-    'sourceUrl': sourceUrl,
-    'formatHeight': formatHeight,
-    'audioBytes': audioBytes,
-    'audioDownloaded': audioDownloaded,
-    'videoBytes': videoBytes,
-    'estimatedBytes': estimatedBytes,
-    'formatBitrate': formatBitrate,
-    'isHls': isHls,
-    'hlsSegDone': hlsSegDone,
-    'hlsAudioSegDone': hlsAudioSegDone,
-  };
+        'id': id,
+        'url': url,
+        'fileName': fileName,
+        'totalBytes': totalBytes,
+        'segments': segments.map((s) => s.toJson()).toList(),
+        'status': status.name,
+        'error': error,
+        'savePath': savePath,
+        'dirPath': dirPath,
+        'createdAt': createdAt,
+        'connections': connections,
+        'audioUrl': audioUrl,
+        'sourceUrl': sourceUrl,
+        'formatHeight': formatHeight,
+        'audioBytes': audioBytes,
+        'audioDownloaded': audioDownloaded,
+        'videoBytes': videoBytes,
+        'estimatedBytes': estimatedBytes,
+        'formatBitrate': formatBitrate,
+        'isHls': isHls,
+        'hlsSegDone': hlsSegDone,
+        'hlsAudioSegDone': hlsAudioSegDone,
+        'finalBytes': finalBytes,
+      };
 
   factory DownloadItem.fromJson(Map<String, dynamic> j) {
     var st = DlStatus.values.firstWhere(
@@ -467,6 +488,7 @@ class DownloadItem {
       isHls: j['isHls'] as bool? ?? false,
       hlsSegDone: (j['hlsSegDone'] as num?)?.toInt() ?? 0,
       hlsAudioSegDone: (j['hlsAudioSegDone'] as num?)?.toInt() ?? 0,
+      finalBytes: (j['finalBytes'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -699,9 +721,8 @@ class DownloadManager extends ChangeNotifier {
   /// download, updates the notification at most every ~2 s, stops when no
   /// download is active. Fire-and-forget; failures never affect downloads.
   void _syncDownloadService() {
-    final active = items
-        .where((i) => i.status == DlStatus.downloading)
-        .toList();
+    final active =
+        items.where((i) => i.status == DlStatus.downloading).toList();
     if (active.isEmpty) {
       if (_serviceRunning) {
         _serviceRunning = false;
@@ -716,11 +737,9 @@ class DownloadManager extends ChangeNotifier {
     final percent = first.totalBytes > 0
         ? (first.progress * 100).round().clamp(0, 100)
         : -1;
-    final label = active.length == 1
-        ? first.fileName
-        : '${active.length} downloads';
-    final text =
-        '$label • ${formatSpeed(totalSpeed)}'
+    final label =
+        active.length == 1 ? first.fileName : '${active.length} downloads';
+    final text = '$label • ${formatSpeed(totalSpeed)}'
         '${percent >= 0 ? ' • $percent%' : ''}';
     if (!_serviceRunning) {
       _serviceRunning = true;
@@ -743,12 +762,10 @@ class DownloadManager extends ChangeNotifier {
       }();
     } else if (now.difference(_lastServiceUpdate).inMilliseconds >= 2000) {
       _lastServiceUpdate = now;
-      systemChannel
-          .invokeMethod<bool>('updateDownloadService', {
-            'text': text,
-            'percent': percent,
-          })
-          .catchError((_) => false);
+      systemChannel.invokeMethod<bool>('updateDownloadService', {
+        'text': text,
+        'percent': percent,
+      }).catchError((_) => false);
     }
   }
 
@@ -867,6 +884,7 @@ class DownloadManager extends ChangeNotifier {
     item.hlsSegDone = 0;
     item.hlsAudioSegDone = 0;
     item.savePath = null;
+    item.finalBytes = 0;
     resume(item);
   }
 
@@ -901,7 +919,7 @@ class DownloadManager extends ChangeNotifier {
     final dot = fileName.lastIndexOf('.');
     final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
     final ext = dot > 0 ? fileName.substring(dot) : '';
-    for (var i = 1; ; i++) {
+    for (var i = 1;; i++) {
       candidate = '$base/$stem ($i)$ext';
       if (!await File(candidate).exists()) return candidate;
     }
@@ -930,10 +948,10 @@ class DownloadManager extends ChangeNotifier {
       // from the Android client.
       ..userAgent = item.isHls
           ? 'com.google.visionos.youtube/1.02 (RealityDevice14,1; U; CPU '
-                'visionOS 2_0 like Mac OS X;)'
+              'visionOS 2_0 like Mac OS X;)'
           : host.contains('googlevideo.com')
-          ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
-          : 'SSDM/1.0 (Android)';
+              ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
+              : 'SSDM/1.0 (Android)';
     item.activeClient = c;
     return c;
   }
@@ -1094,12 +1112,9 @@ class DownloadManager extends ChangeNotifier {
         if (item.pauseRequested) throw const _Paused();
         await _muxOrKeepVideo(item, part, finalPath);
       } else {
-        await part.rename(finalPath);
+        await _renameOrCopy(part, finalPath);
       }
-      item.savePath = finalPath;
-      item.status = DlStatus.completed;
-      item.speedBps = 0;
-      onItemCompleted?.call(item);
+      await _finishCompleted(item, finalPath);
     } on _Paused {
       item.status = DlStatus.paused;
       item.speedBps = 0;
@@ -1121,6 +1136,40 @@ class DownloadManager extends ChangeNotifier {
     }
   }
 
+  /// Rename [from] to [toPath], falling back to copy+delete (e.g. across
+  /// filesystems). No-op when [from] is gone but a non-empty final file
+  /// already exists (mux output / earlier finalize).
+  Future<void> _renameOrCopy(File from, String toPath) async {
+    if (!await from.exists()) {
+      if (await safeFileLength(File(toPath)) > 0) return;
+      throw PathNotFoundException(from.path, const OSError(), 'Part missing');
+    }
+    final out = File(toPath);
+    if (await out.exists()) await out.delete();
+    try {
+      await from.rename(toPath);
+    } catch (_) {
+      await from.copy(toPath);
+      if (await from.exists()) await from.delete();
+    }
+  }
+
+  /// Mark [item] completed at [finalPath]; totals come from the actual
+  /// final file when it exists, else the known downloaded total, so the
+  /// UI lands exactly on 100% and a missing part can never fail finalize.
+  Future<void> _finishCompleted(DownloadItem item, String finalPath) async {
+    final known = item.downloadedBytes;
+    item.finalBytes = chooseFinalBytes(
+      actualBytes: await safeFileLength(File(finalPath)),
+      knownBytes: known,
+    );
+    if (item.finalBytes > 0) item.totalBytes = item.finalBytes;
+    item.savePath = finalPath;
+    item.status = DlStatus.completed;
+    item.speedBps = 0;
+    onItemCompleted?.call(item);
+  }
+
   /// Mux part (video) + '<part>.audio' into [finalPath] via the platform
   /// MediaMuxer (streams samples, never loads the file in memory — safe for
   /// multi-GB downloads). On mux failure, keep the video-only file.
@@ -1130,26 +1179,34 @@ class DownloadManager extends ChangeNotifier {
     String finalPath,
   ) async {
     final audioPart = _audioPartFile(item);
+    // Already finalized (e.g. resumed after mux): output exists, parts gone.
+    if (!await part.exists() && await safeFileLength(File(finalPath)) > 0) {
+      if (await audioPart.exists()) await audioPart.delete();
+      return;
+    }
     var muxed = false;
-    try {
-      muxed =
-          await systemChannel.invokeMethod<bool>('muxMp4', {
-            'video': part.path,
-            'audio': audioPart.path,
-            'output': finalPath,
-          }) ??
-          false;
-    } catch (_) {
-      muxed = false;
+    if (await safeFileLength(part) > 0 && await safeFileLength(audioPart) > 0) {
+      try {
+        muxed = await systemChannel.invokeMethod<bool>('muxMp4', {
+              'video': part.path,
+              'audio': audioPart.path,
+              'output': finalPath,
+            }) ??
+            false;
+      } catch (_) {
+        muxed = false;
+      }
+      // Trust the output file, not just the platform reply.
+      if (muxed && await safeFileLength(File(finalPath)) == 0) {
+        muxed = false;
+      }
     }
     if (muxed) {
       if (await part.exists()) await part.delete();
       if (await audioPart.exists()) await audioPart.delete();
     } else {
       // Never lose the download: keep the video-only file and say so.
-      final out = File(finalPath);
-      if (await out.exists()) await out.delete();
-      await part.rename(finalPath);
+      await _renameOrCopy(part, finalPath);
       if (await audioPart.exists()) await audioPart.delete();
       item.error = 'Audio merge failed; saved video only';
     }
@@ -1181,6 +1238,11 @@ class DownloadManager extends ChangeNotifier {
     if (!await audioPart.exists()) {
       item.hlsAudioSegDone = 0;
       item.audioDownloaded = 0;
+      // Create it now: the segment loop stats this file, and length() on
+      // a missing audio part was failing downloads at 100%.
+      if (item.audioUrl != null) {
+        await audioPart.create(recursive: true);
+      }
     }
     // Audio-only HLS: no paired audio and no chosen height; the main
     // playlist is the audio rendition, saved under the .m4a name.
@@ -1199,14 +1261,9 @@ class DownloadManager extends ChangeNotifier {
       await _muxOrKeepVideo(item, part, finalPath);
     } else {
       // No paired audio (or audio-only): the concatenated TS is the file.
-      await part.rename(finalPath);
+      await _renameOrCopy(part, finalPath);
     }
-    // Final totals are the actual bytes, so progress lands exactly on 100%.
-    item.totalBytes = item.downloadedBytes;
-    item.savePath = finalPath;
-    item.status = DlStatus.completed;
-    item.speedBps = 0;
-    onItemCompleted?.call(item);
+    await _finishCompleted(item, finalPath);
   }
 
   /// Fetch and parse an HLS media playlist. On 403/410 the playlist URL is
@@ -1321,7 +1378,7 @@ class DownloadManager extends ChangeNotifier {
     }
 
     // Reconcile persisted counters with what is actually on disk.
-    var onDisk = await file.exists() ? await file.length() : 0;
+    var onDisk = await safeFileLength(file);
     if (doneCount() == 0 && onDisk > 0) {
       // No completed segment recorded: partial garbage, start clean.
       await file.writeAsBytes(const [], flush: true);
@@ -1361,11 +1418,12 @@ class DownloadManager extends ChangeNotifier {
     }
 
     updateEstimate();
+    if (!await file.exists()) await file.create(recursive: true);
     var refreshes = 0;
     while (doneCount() < segUrls.length) {
       if (item.pauseRequested) throw const _Paused();
       final index = doneCount();
-      final lengthBefore = await file.length();
+      final lengthBefore = await safeFileLength(file);
       final bytesBefore = streamBytes();
       var attempts = 0;
       while (true) {
@@ -1594,8 +1652,7 @@ class DownloadManager extends ChangeNotifier {
   /// resumable via Range when the server allows it).
   Future<void> _downloadAudio(DownloadItem item, HttpClient client) async {
     final audioPart = _audioPartFile(item);
-    var existing = 0;
-    if (await audioPart.exists()) existing = await audioPart.length();
+    var existing = await safeFileLength(audioPart);
     if (item.audioBytes > 0 && existing == item.audioBytes) {
       item.audioDownloaded = existing;
       return; // already complete (e.g. paused during mux)
@@ -1990,8 +2047,8 @@ class _DownloadsPageState extends State<DownloadsPage>
                             c == 'All'
                                 ? manager.t('all')
                                 : c == 'Completed'
-                                ? manager.t('completed')
-                                : c,
+                                    ? manager.t('completed')
+                                    : c,
                           ),
                           selected: _category == c,
                           onSelected: (_) => setState(() => _category = c),
@@ -2032,35 +2089,35 @@ class _DownloadsPageState extends State<DownloadsPage>
   }
 
   Widget _stat(String label, String value) => Column(
-    children: [
-      Text(
-        value,
-        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-      ),
-      Text(label, style: const TextStyle(fontSize: 12)),
-    ],
-  );
+        children: [
+          Text(
+            value,
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          ),
+          Text(label, style: const TextStyle(fontSize: 12)),
+        ],
+      );
 }
 
 Color categoryColor(String cat) => switch (cat) {
-  'Video' => Colors.red,
-  'Music' => Colors.purple,
-  'Images' => Colors.teal,
-  'Documents' => Colors.blue,
-  'Archives' => Colors.orange,
-  'Apps' => Colors.green,
-  _ => Colors.grey,
-};
+      'Video' => Colors.red,
+      'Music' => Colors.purple,
+      'Images' => Colors.teal,
+      'Documents' => Colors.blue,
+      'Archives' => Colors.orange,
+      'Apps' => Colors.green,
+      _ => Colors.grey,
+    };
 
 IconData categoryIcon(String cat) => switch (cat) {
-  'Video' => Icons.movie,
-  'Music' => Icons.music_note,
-  'Images' => Icons.image,
-  'Documents' => Icons.description,
-  'Archives' => Icons.folder_zip,
-  'Apps' => Icons.android,
-  _ => Icons.insert_drive_file,
-};
+      'Video' => Icons.movie,
+      'Music' => Icons.music_note,
+      'Images' => Icons.image,
+      'Documents' => Icons.description,
+      'Archives' => Icons.folder_zip,
+      'Apps' => Icons.android,
+      _ => Icons.insert_drive_file,
+    };
 
 class DownloadTile extends StatelessWidget {
   final DownloadItem item;
@@ -2771,8 +2828,7 @@ Future<void> showTorrentDialog(BuildContext context, String url) async {
   } else if (choice == 'app') {
     var ok = false;
     try {
-      ok =
-          await systemChannel.invokeMethod<bool>('openExternal', {
+      ok = await systemChannel.invokeMethod<bool>('openExternal', {
             'url': url,
           }) ??
           false;
@@ -2969,9 +3025,8 @@ class _BrowserPageState extends State<BrowserPage> {
         'SsdmMedia',
         onMessageReceived: (msg) {
           try {
-            final list = (jsonDecode(msg.message) as List)
-                .map((e) => '$e')
-                .toList();
+            final list =
+                (jsonDecode(msg.message) as List).map((e) => '$e').toList();
             final before = _media.length;
             _media.addAll(list);
             if (_media.length != before && mounted) setState(() {});
