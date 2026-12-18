@@ -120,8 +120,7 @@ MuxResult parseMuxResult(Object? raw) {
 /// Bilingual, user-visible mux failure (shown in the item error field;
 /// the item stays resumable instead of completing without sound).
 String muxFailureMessage(String? detail) {
-  final base =
-      'Audio merge failed — tap resume to retry. / '
+  final base = 'Audio merge failed — tap resume to retry. / '
       'অডিও জোড়া দেওয়া যায়নি — আবার চেষ্টা করতে resume চাপুন।';
   return (detail == null || detail.isEmpty) ? base : '$base ($detail)';
 }
@@ -191,6 +190,34 @@ class _ParallelStalled implements Exception {
   const _ParallelStalled();
 }
 
+/// HLS segment workers: SEQUENTIAL (1) by default — parallel segment
+/// fetches stalled real downloads at 0 B on the user's network
+/// (v1.4.2/v1.4.3), while sequential HLS (v1.4.1) downloaded fine.
+/// Parallel is opt-in via the experimental Settings toggle and is then
+/// bounded by the connections setting (max 6). Video+audio streams still
+/// run concurrently either way.
+int hlsWorkerCount({
+  required bool parallelEnabled,
+  required int connections,
+}) =>
+    parallelEnabled ? connections.clamp(1, 6).toInt() : 1;
+
+/// Bilingual error shown when a download receives no bytes at all within
+/// the hard timeout; the item stays resumable instead of hanging at 0 B.
+String noBytesTimeoutMessage() =>
+    'No data received for 30 seconds — tap resume to retry. / '
+    '৩০ সেকেন্ডে কোনো ডেটা আসেনি — আবার চেষ্টা করতে resume চাপুন।';
+
+/// Total to show/use before the probe or playlist refines it: the exact
+/// total when known, else the estimate, else -1 (unknown). Restart/resume
+/// used to reset totalBytes to -1 and lose the estimate, so the tile
+/// showed an unknown total for the whole connecting stage.
+int initialTotalBytes({
+  required int totalBytes,
+  required int estimatedBytes,
+}) =>
+    totalBytes > 0 ? totalBytes : (estimatedBytes > 0 ? estimatedBytes : -1);
+
 const Map<String, List<String>> kCategoryExts = {
   'Video': ['mp4', 'mkv', 'webm', 'avi', 'mov', 'm4v', '3gp', 'ts', 'm3u8'],
   'Music': ['mp3', 'm4a', 'aac', 'ogg', 'flac', 'wav', 'opus'],
@@ -201,9 +228,8 @@ const Map<String, List<String>> kCategoryExts = {
 };
 
 String categoryForFile(String fileName) {
-  final ext = fileName.contains('.')
-      ? fileName.split('.').last.toLowerCase()
-      : '';
+  final ext =
+      fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '';
   for (final e in kCategoryExts.entries) {
     if (e.value.contains(ext)) return e.key;
   }
@@ -352,7 +378,8 @@ const Map<String, Map<String, String>> kStrings = {
     'wifiOnly': 'Wi-Fi only downloads',
     'folderName': 'Download folder name',
     'torrentTitle': 'Torrent / magnet link',
-    'torrentBody': 'SSDM does not have a built-in torrent engine yet (planned). Open this link in an installed torrent app?',
+    'torrentBody':
+        'SSDM does not have a built-in torrent engine yet (planned). Open this link in an installed torrent app?',
     'openTorrentApp': 'Open torrent app',
     'downloadTorrentFile': 'Download .torrent file',
     'detectedMedia': 'Detected media',
@@ -367,6 +394,10 @@ const Map<String, Map<String, String>> kStrings = {
     'ytLoginButton': 'Log in via Browser',
     'ytClearLogin': 'Clear YouTube login',
     'merging': 'Merging audio…',
+    'connecting': 'Connecting…',
+    'parallelSegments': 'Parallel segments (experimental)',
+    'parallelSegmentsHint':
+        'Download HLS segments in parallel. May stall on some networks; off is recommended.',
   },
   'bn': {
     'appTitle': 'SS Download Manager',
@@ -430,7 +461,8 @@ const Map<String, Map<String, String>> kStrings = {
     'wifiOnly': 'শুধু Wi-Fi-তে ডাউনলোড',
     'folderName': 'ডাউনলোড ফোল্ডারের নাম',
     'torrentTitle': 'টরেন্ট / ম্যাগনেট লিংক',
-    'torrentBody': 'SSDM-এ এখনো বিল্ট-ইন টরেন্ট ইঞ্জিন নেই (পরিকল্পনায় আছে)। ইনস্টল করা টরেন্ট অ্যাপে খুলবেন?',
+    'torrentBody':
+        'SSDM-এ এখনো বিল্ট-ইন টরেন্ট ইঞ্জিন নেই (পরিকল্পনায় আছে)। ইনস্টল করা টরেন্ট অ্যাপে খুলবেন?',
     'openTorrentApp': 'টরেন্ট অ্যাপ খুলুন',
     'downloadTorrentFile': '.torrent ফাইল ডাউনলোড',
     'detectedMedia': 'পাওয়া মিডিয়া',
@@ -445,6 +477,10 @@ const Map<String, Map<String, String>> kStrings = {
     'ytLoginButton': 'Browser দিয়ে লগইন করুন',
     'ytClearLogin': 'YouTube লগইন মুছুন',
     'merging': 'অডিও জোড়া দেওয়া হচ্ছে…',
+    'connecting': 'সংযোগ হচ্ছে…',
+    'parallelSegments': 'Parallel segments (পরীক্ষামূলক)',
+    'parallelSegmentsHint':
+        'HLS segment একসাথে নামাবে। কিছু network-এ আটকাতে পারে; বন্ধ রাখাই ভালো।',
   },
 };
 
@@ -494,6 +530,11 @@ class DownloadItem {
   double speedBps = 0;
   bool pauseRequested = false;
   HttpClient? activeClient;
+  // Transient per-run state (never persisted): bytes actually received
+  // since this run started (drives the Connecting phase + 30 s zero-byte
+  // hard timeout) and whether that timeout already fired.
+  int bytesReceivedThisRun = 0;
+  bool stallTimeoutRequested = false;
   int _lastBytes = 0;
   int _lastMs = 0;
 
@@ -527,8 +568,14 @@ class DownloadItem {
   int get downloadedBytes => finalBytes > 0
       ? finalBytes
       : segments.fold(0, (a, s) => a + s.downloaded) + audioDownloaded;
-  double get progress =>
-      totalBytes > 0 ? (downloadedBytes / totalBytes).clamp(0, 1) : 0;
+
+  /// Exact total when known, else the estimate (never a bare unknown
+  /// while an estimate exists).
+  int get displayTotalBytes =>
+      initialTotalBytes(totalBytes: totalBytes, estimatedBytes: estimatedBytes);
+  double get progress => displayTotalBytes > 0
+      ? (downloadedBytes / displayTotalBytes).clamp(0, 1)
+      : 0;
   String get category => categoryForFile(fileName);
 
   void tickSpeed() {
@@ -543,31 +590,31 @@ class DownloadItem {
   }
 
   Map<String, dynamic> toJson() => {
-    'id': id,
-    'url': url,
-    'fileName': fileName,
-    'totalBytes': totalBytes,
-    'segments': segments.map((s) => s.toJson()).toList(),
-    'status': status.name,
-    'error': error,
-    'savePath': savePath,
-    'dirPath': dirPath,
-    'createdAt': createdAt,
-    'connections': connections,
-    'audioUrl': audioUrl,
-    'sourceUrl': sourceUrl,
-    'formatHeight': formatHeight,
-    'audioBytes': audioBytes,
-    'audioDownloaded': audioDownloaded,
-    'videoBytes': videoBytes,
-    'estimatedBytes': estimatedBytes,
-    'formatBitrate': formatBitrate,
-    'isHls': isHls,
-    'hlsSegDone': hlsSegDone,
-    'hlsAudioSegDone': hlsAudioSegDone,
-    'finalBytes': finalBytes,
-    'phase': phase,
-  };
+        'id': id,
+        'url': url,
+        'fileName': fileName,
+        'totalBytes': totalBytes,
+        'segments': segments.map((s) => s.toJson()).toList(),
+        'status': status.name,
+        'error': error,
+        'savePath': savePath,
+        'dirPath': dirPath,
+        'createdAt': createdAt,
+        'connections': connections,
+        'audioUrl': audioUrl,
+        'sourceUrl': sourceUrl,
+        'formatHeight': formatHeight,
+        'audioBytes': audioBytes,
+        'audioDownloaded': audioDownloaded,
+        'videoBytes': videoBytes,
+        'estimatedBytes': estimatedBytes,
+        'formatBitrate': formatBitrate,
+        'isHls': isHls,
+        'hlsSegDone': hlsSegDone,
+        'hlsAudioSegDone': hlsAudioSegDone,
+        'finalBytes': finalBytes,
+        'phase': phase,
+      };
 
   factory DownloadItem.fromJson(Map<String, dynamic> j) {
     var st = DlStatus.values.firstWhere(
@@ -649,6 +696,8 @@ class DownloadManager extends ChangeNotifier {
   String language = 'en';
   String? lastClipboardOffered;
   bool wifiOnly = false;
+  bool parallelSegments =
+      false; // experimental, default OFF (see hlsWorkerCount)
   bool wifiBlocked = false;
 
   /// One-shot navigation requests consumed by HomePage/BrowserPage
@@ -665,6 +714,7 @@ class DownloadManager extends ChangeNotifier {
   // Foreground-service state (background downloads): started when the
   // first download becomes active, updated throttled, stopped when none
   // remain. All platform calls are best-effort (try/catch).
+  final Map<String, Timer> _zeroByteTimers = {};
   bool _serviceRunning = false;
   bool _notifPermissionRequested = false;
   DateTime _lastServiceUpdate = DateTime.fromMillisecondsSinceEpoch(0);
@@ -686,6 +736,7 @@ class DownloadManager extends ChangeNotifier {
     limiter.limitKBs = _prefs!.getInt('speedLimitKBs') ?? 0;
     language = _prefs!.getString('language') ?? 'en';
     wifiOnly = _prefs!.getBool('wifiOnly') ?? false;
+    parallelSegments = _prefs!.getBool('parallelSegments') ?? false;
     folderName = _prefs!.getString('folderName') ?? 'SSDM';
     // Restore the captured YouTube session (never logged).
     VideoSession.youtubeCookies = _prefs!.getString('ytCookies');
@@ -751,6 +802,7 @@ class DownloadManager extends ChangeNotifier {
     await p.setString('language', language);
     await p.setString('theme', themeMode.name);
     await p.setBool('wifiOnly', wifiOnly);
+    await p.setBool('parallelSegments', parallelSegments);
     await p.setString('folderName', folderName);
     notifyListeners();
   }
@@ -794,6 +846,50 @@ class DownloadManager extends ChangeNotifier {
 
   bool isDuplicate(String url) => items.any((i) => i.url == url);
 
+  /// Hard timeout: a run that receives ZERO bytes in 30 s (playlist,
+  /// probe, segment or audio stage — any mode) fails visibly and stays
+  /// resumable instead of hanging at 0 B / 0 B/s. The v1.4.3 watchdog
+  /// only started after the playlist was fetched, so a stall in the
+  /// playlist/probe stage was never rescued. Re-armed when parallel HLS
+  /// falls back to sequential, giving that attempt its own window.
+  void _armZeroByteWatchdog(DownloadItem item) {
+    _zeroByteTimers.remove(item.id)?.cancel();
+    _zeroByteTimers[item.id] = Timer(const Duration(seconds: 30), () {
+      if (item.status != DlStatus.downloading ||
+          item.pauseRequested ||
+          item.bytesReceivedThisRun > 0 ||
+          item.phase == 'merging') {
+        return;
+      }
+      item.stallTimeoutRequested = true;
+      item.error = noBytesTimeoutMessage();
+      try {
+        item.activeClient?.close(force: true);
+      } catch (_) {}
+      persist();
+      notifyListeners();
+    });
+  }
+
+  void _cancelZeroByteWatchdog(DownloadItem item) {
+    _zeroByteTimers.remove(item.id)?.cancel();
+  }
+
+  /// Record received bytes: ends the Connecting phase on first data.
+  void _noteBytesReceived(DownloadItem item, int bytes) {
+    if (bytes <= 0) return;
+    item.bytesReceivedThisRun += bytes;
+    if (item.phase == 'connecting') {
+      item.phase = null;
+      notifyListeners();
+    }
+  }
+
+  void _throwIfStalled(DownloadItem item) {
+    if (item.stallTimeoutRequested) throw const _NoBytesTimeout();
+    if (item.pauseRequested) throw const _Paused();
+  }
+
   DownloadItem add(
     String url, {
     String? fileName,
@@ -836,9 +932,8 @@ class DownloadManager extends ChangeNotifier {
   /// download, updates the notification at most every ~2 s, stops when no
   /// download is active. Fire-and-forget; failures never affect downloads.
   void _syncDownloadService() {
-    final active = items
-        .where((i) => i.status == DlStatus.downloading)
-        .toList();
+    final active =
+        items.where((i) => i.status == DlStatus.downloading).toList();
     if (active.isEmpty) {
       if (_serviceRunning) {
         _serviceRunning = false;
@@ -853,11 +948,9 @@ class DownloadManager extends ChangeNotifier {
     final percent = first.totalBytes > 0
         ? (first.progress * 100).round().clamp(0, 100)
         : -1;
-    final label = active.length == 1
-        ? first.fileName
-        : '${active.length} downloads';
-    final text =
-        '$label • ${formatSpeed(totalSpeed)}'
+    final label =
+        active.length == 1 ? first.fileName : '${active.length} downloads';
+    final text = '$label • ${formatSpeed(totalSpeed)}'
         '${percent >= 0 ? ' • $percent%' : ''}';
     if (!_serviceRunning) {
       _serviceRunning = true;
@@ -880,12 +973,10 @@ class DownloadManager extends ChangeNotifier {
       }();
     } else if (now.difference(_lastServiceUpdate).inMilliseconds >= 2000) {
       _lastServiceUpdate = now;
-      systemChannel
-          .invokeMethod<bool>('updateDownloadService', {
-            'text': text,
-            'percent': percent,
-          })
-          .catchError((_) => false);
+      systemChannel.invokeMethod<bool>('updateDownloadService', {
+        'text': text,
+        'percent': percent,
+      }).catchError((_) => false);
     }
   }
 
@@ -985,6 +1076,10 @@ class DownloadManager extends ChangeNotifier {
     item.pauseRequested = false;
     item.error = null;
     item.phase = null;
+    item.totalBytes = initialTotalBytes(
+      totalBytes: item.totalBytes,
+      estimatedBytes: item.estimatedBytes,
+    );
     item.status = DlStatus.queued;
     persist();
     notifyListeners();
@@ -1000,7 +1095,7 @@ class DownloadManager extends ChangeNotifier {
     if (await audio.exists()) await audio.delete();
     await _deleteHlsSegDirs(item);
     item.segments = [];
-    item.totalBytes = -1;
+    item.totalBytes = item.estimatedBytes > 0 ? item.estimatedBytes : -1;
     item.videoBytes = -1;
     item.audioDownloaded = 0;
     item.hlsSegDone = 0;
@@ -1039,9 +1134,10 @@ class DownloadManager extends ChangeNotifier {
   Directory _hlsSegDir(
     DownloadItem item, {
     required bool audioStream,
-  }) => Directory(
-    '${audioStream ? _audioPartFile(item).path : _partFile(item).path}.segs',
-  );
+  }) =>
+      Directory(
+        '${audioStream ? _audioPartFile(item).path : _partFile(item).path}.segs',
+      );
 
   Future<void> _deleteHlsSegDirs(DownloadItem item) async {
     for (final audio in [false, true]) {
@@ -1059,7 +1155,7 @@ class DownloadManager extends ChangeNotifier {
     final dot = fileName.lastIndexOf('.');
     final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
     final ext = dot > 0 ? fileName.substring(dot) : '';
-    for (var i = 1; ; i++) {
+    for (var i = 1;; i++) {
       candidate = '$base/$stem ($i)$ext';
       if (!await File(candidate).exists()) return candidate;
     }
@@ -1094,10 +1190,10 @@ class DownloadManager extends ChangeNotifier {
       // from the Android client.
       ..userAgent = item.isHls
           ? 'com.google.visionos.youtube/1.02 (RealityDevice14,1; U; CPU '
-                'visionOS 2_0 like Mac OS X;)'
+              'visionOS 2_0 like Mac OS X;)'
           : host.contains('googlevideo.com')
-          ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
-          : 'SSDM/1.0 (Android)';
+              ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
+              : 'SSDM/1.0 (Android)';
     item.activeClient = c;
     return c;
   }
@@ -1112,8 +1208,12 @@ class DownloadManager extends ChangeNotifier {
   }) async {
     final source = item.sourceUrl;
     if (source == null || !isYouTubeUrl(source)) return false;
+    if (item.stallTimeoutRequested || item.pauseRequested) return false;
     try {
       final info = await fetchYouTube(source);
+      // The zero-byte watchdog may have fired while extraction ran; do
+      // not mutate a failed item or keep retry loops alive.
+      if (item.stallTimeoutRequested || item.pauseRequested) return false;
       if (audio || (item.isHls && item.formatHeight == null)) {
         // Paired-audio refresh, or an audio-only HLS item (its main stream
         // is the audio playlist, matched as the best audio format).
@@ -1150,10 +1250,13 @@ class DownloadManager extends ChangeNotifier {
     HttpClient client, {
     bool retried = false,
   }) async {
-    final req = await client.getUrl(Uri.parse(item.url));
+    _throwIfStalled(item);
+    final req = await client
+        .getUrl(Uri.parse(item.url))
+        .timeout(const Duration(seconds: 30));
     _applySessionHeaders(req, item.url);
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
-    final resp = await req.close();
+    final resp = await req.close().timeout(const Duration(seconds: 30));
     final disposition = resp.headers.value('content-disposition') ?? '';
     final fnMatch = RegExp(r'''filename\*?=(?:UTF-8'')?"?([^";]+)"?''')
         .firstMatch(disposition);
@@ -1173,7 +1276,10 @@ class DownloadManager extends ChangeNotifier {
           .contains('bytes');
     } else {
       final code = resp.statusCode;
-      await resp.drain<void>().catchError((_) {});
+      await resp
+          .drain<void>()
+          .timeout(const Duration(seconds: 10))
+          .catchError((_) {});
       if ((code == 403 || code == 410) &&
           !retried &&
           !item.pauseRequested &&
@@ -1182,7 +1288,10 @@ class DownloadManager extends ChangeNotifier {
       }
       throw HttpException('HTTP $code');
     }
-    await resp.drain<void>().catchError((_) {});
+    await resp
+        .drain<void>()
+        .timeout(const Duration(seconds: 10))
+        .catchError((_) {});
     // Main stream size is the video alone; totalBytes (UI/progress) also
     // counts the paired audio stream when its size is known.
     item.videoBytes = item.totalBytes;
@@ -1196,7 +1305,16 @@ class DownloadManager extends ChangeNotifier {
     item.status = DlStatus.downloading;
     item.pauseRequested = false;
     item.error = null;
-    item.phase = null;
+    item.bytesReceivedThisRun = 0;
+    item.stallTimeoutRequested = false;
+    item.totalBytes = initialTotalBytes(
+      totalBytes: item.totalBytes,
+      estimatedBytes: item.estimatedBytes,
+    );
+    // Connecting… until the first bytes of this run arrive (a resumed
+    // item that already holds bytes goes straight to Downloading).
+    item.phase = item.downloadedBytes > 0 ? null : 'connecting';
+    _armZeroByteWatchdog(item);
     notifyListeners();
     _syncDownloadService();
     final client = _newClient(item);
@@ -1275,12 +1393,17 @@ class DownloadManager extends ChangeNotifier {
       item.phase = null;
       if (item.pauseRequested) {
         item.status = DlStatus.paused;
+      } else if (item.stallTimeoutRequested) {
+        item.status = DlStatus.failed;
+        item.error = noBytesTimeoutMessage();
       } else {
         item.status = DlStatus.failed;
         item.error = '$e';
       }
       item.speedBps = 0;
     } finally {
+      _cancelZeroByteWatchdog(item);
+      if (item.phase == 'connecting') item.phase = null;
       client.close(force: true);
       item.activeClient = null;
       persist();
@@ -1516,7 +1639,7 @@ class DownloadManager extends ChangeNotifier {
   }) async {
     var failures = 0;
     while (true) {
-      if (item.pauseRequested) throw const _Paused();
+      _throwIfStalled(item);
       final playlistUrl = audioStream ? item.audioUrl! : item.url;
       try {
         final req = await client
@@ -1526,7 +1649,10 @@ class DownloadManager extends ChangeNotifier {
         final resp = await req.close().timeout(const Duration(seconds: 30));
         if (resp.statusCode != 200) {
           final code = resp.statusCode;
-          await resp.drain<void>().catchError((_) {});
+          await resp
+              .drain<void>()
+              .timeout(const Duration(seconds: 10))
+              .catchError((_) {});
           throw HttpException('HTTP $code');
         }
         final body = await resp
@@ -1540,8 +1666,10 @@ class DownloadManager extends ChangeNotifier {
         return parsed;
       } on _Paused {
         rethrow;
+      } on _NoBytesTimeout {
+        rethrow;
       } catch (e) {
-        if (item.pauseRequested) throw const _Paused();
+        _throwIfStalled(item);
         final code = e is HttpException
             ? int.tryParse(e.message.replaceAll('HTTP ', ''))
             : null;
@@ -1568,8 +1696,9 @@ class DownloadManager extends ChangeNotifier {
   }
 
   /// Download one HLS stream (video, paired audio, or audio-only main
-  /// stream) with parallel segment workers (up to 6, bounded by the
-  /// connections setting). Each segment lands in its own file under
+  /// stream). Segments download SEQUENTIALLY by default (parallel
+  /// workers stalled at 0 B on real networks); parallel workers (up to
+  /// 6, bounded by connections) only with the experimental toggle on. Each segment lands in its own file under
   /// '<part>.segs' (renamed from .tmp only when complete, so existing
   /// segment files are resume-safe and skipped), then segments are
   /// concatenated in order into the part file with 1 MB copy buffers and
@@ -1595,17 +1724,22 @@ class DownloadManager extends ChangeNotifier {
     var segUrls = playlist.urls;
     if (!audioStream) {
       // Estimate the final size from bitrate x playlist duration when the
-      // picker could not, then re-check storage before segments download.
+      // picker could not, and always surface a known total (exact or
+      // estimated) before segments download — never an unknown total
+      // while an estimate exists. Then re-check storage.
       if (item.estimatedBytes <= 0 &&
           item.formatBitrate > 0 &&
           playlist.durationSeconds > 0) {
         item.estimatedBytes =
             (item.formatBitrate * playlist.durationSeconds / 8).round();
-        if (item.totalBytes <= 0) item.totalBytes = item.estimatedBytes;
-        persist();
       }
+      item.totalBytes = initialTotalBytes(
+        totalBytes: item.totalBytes,
+        estimatedBytes: item.estimatedBytes,
+      );
+      persist();
       await _checkStorage(item);
-      if (item.pauseRequested) throw const _Paused();
+      _throwIfStalled(item);
     }
 
     int doneCount() => audioStream ? item.hlsAudioSegDone : item.hlsSegDone;
@@ -1681,6 +1815,10 @@ class DownloadManager extends ChangeNotifier {
         baseBytes + existingSegs.values.fold<int>(0, (a, b) => a + b);
     setDoneCount(baseCount + existingSegs.length);
     setStreamBytes(completedBytes);
+    item.totalBytes = initialTotalBytes(
+      totalBytes: item.totalBytes,
+      estimatedBytes: item.estimatedBytes,
+    );
     persist();
 
     void updateEstimate() {
@@ -1729,13 +1867,21 @@ class DownloadManager extends ChangeNotifier {
       return refreshing!;
     }
 
-    // Watchdog (v1.4.3): parallel mode that yields zero bytes in 20 s
-    // (e.g. 403-refresh loop) aborts and retries sequentially.
+    final workers = sequentialFallback
+        ? 1
+        : hlsWorkerCount(
+            parallelEnabled: parallelSegments,
+            connections: item.connections,
+          );
+    // Watchdog: PARALLEL mode (experimental toggle on) that yields zero
+    // bytes in 20 s (e.g. 403-refresh loop) aborts and retries
+    // sequentially. Sequential mode is covered by the 30 s zero-byte
+    // hard timeout armed in _run, which also covers playlist/probe.
     var bytesReceived = 0;
     var parallelAborted = false;
     final streamStarted = DateTime.now();
     Timer? watchdog;
-    if (!sequentialFallback && todo.isNotEmpty) {
+    if (workers > 1 && todo.isNotEmpty) {
       watchdog = Timer.periodic(const Duration(seconds: 2), (_) {
         if (bytesReceived == 0 &&
             DateTime.now().difference(streamStarted).inSeconds >= 20) {
@@ -1756,6 +1902,7 @@ class DownloadManager extends ChangeNotifier {
       var attempts = 0;
       var refreshes = 0;
       while (true) {
+        _throwIfStalled(item);
         attempts++;
         var written = 0;
         try {
@@ -1768,7 +1915,10 @@ class DownloadManager extends ChangeNotifier {
           final resp = await req.close().timeout(const Duration(seconds: 30));
           if (resp.statusCode != 200) {
             final code = resp.statusCode;
-            await resp.drain<void>().catchError((_) {});
+            await resp
+                .drain<void>()
+                .timeout(const Duration(seconds: 10))
+                .catchError((_) {});
             throw HttpException('HTTP $code');
           }
           final sink = tmp.openWrite();
@@ -1784,6 +1934,7 @@ class DownloadManager extends ChangeNotifier {
               sink.add(chunk);
               written += chunk.length;
               bytesReceived += chunk.length;
+              _noteBytesReceived(item, chunk.length);
               setStreamBytes(streamBytes() + chunk.length);
             }
             await sink.flush();
@@ -1807,6 +1958,9 @@ class DownloadManager extends ChangeNotifier {
           try {
             if (await tmp.exists()) await tmp.delete();
           } catch (_) {}
+          if (item.stallTimeoutRequested) {
+            throw const _NoBytesTimeout();
+          }
           if (parallelAborted) throw const _ParallelStalled();
           if (e is _Paused || item.pauseRequested) throw const _Paused();
           final code = e is HttpException
@@ -1845,9 +1999,6 @@ class DownloadManager extends ChangeNotifier {
       }
     }
 
-    final workers = sequentialFallback
-        ? 1
-        : item.connections.clamp(1, 6).toInt();
     try {
       await runHlsWorkers(todo, workers, (index) async {
         if (item.pauseRequested) throw const _Paused();
@@ -1855,11 +2006,15 @@ class DownloadManager extends ChangeNotifier {
       });
     } on _ParallelStalled {
       watchdog?.cancel();
-      if (item.pauseRequested) throw const _Paused();
-      item.error =
-          'Parallel download stalled; switched to sequential. / '
+      _throwIfStalled(item);
+      item.error = 'Parallel download stalled; switched to sequential. / '
           'Parallel download আটকে গেছে; sequential-এ বদলে দেওয়া হয়েছে।';
+      // Sequential retry gets its own zero-byte window and Connecting
+      // phase (the parallel attempt may have eaten most of the first).
+      if (item.bytesReceivedThisRun == 0) item.phase = 'connecting';
+      _armZeroByteWatchdog(item);
       persist();
+      notifyListeners();
       // Old client was force-closed by the watchdog; use a fresh one.
       await _downloadHlsStream(
         item,
@@ -1953,7 +2108,10 @@ class DownloadManager extends ChangeNotifier {
       await _runSegmentSequential(item, client, seg);
       return;
     }
-    final req = await client.getUrl(Uri.parse(item.url));
+    _throwIfStalled(item);
+    final req = await client
+        .getUrl(Uri.parse(item.url))
+        .timeout(const Duration(seconds: 30));
     _applySessionHeaders(req, item.url);
     final useRange = acceptRanges && item.videoBytes > 0;
     if (useRange) {
@@ -1962,13 +2120,19 @@ class DownloadManager extends ChangeNotifier {
         'bytes=${seg.start + seg.downloaded}-${seg.end}',
       );
     }
-    final resp = await req.close();
+    final resp = await req.close().timeout(const Duration(seconds: 30));
     if (resp.statusCode != 200 && resp.statusCode != 206) {
-      await resp.drain<void>().catchError((_) {});
+      await resp
+          .drain<void>()
+          .timeout(const Duration(seconds: 10))
+          .catchError((_) {});
       throw HttpException('HTTP ${resp.statusCode}');
     }
     if (useRange && resp.statusCode == 200 && seg.start + seg.downloaded > 0) {
-      await resp.drain<void>().catchError((_) {});
+      await resp
+          .drain<void>()
+          .timeout(const Duration(seconds: 10))
+          .catchError((_) {});
       throw const HttpException(
         'Server does not support resume (Range ignored)',
       );
@@ -1976,12 +2140,13 @@ class DownloadManager extends ChangeNotifier {
     final raf = await _partFile(item).open(mode: FileMode.append);
     try {
       await raf.setPosition(seg.start + seg.downloaded);
-      await for (final chunk in resp) {
-        if (item.pauseRequested) throw const _Paused();
+      await for (final chunk in resp.timeout(const Duration(seconds: 30))) {
+        _throwIfStalled(item);
         await limiter.acquire(chunk.length);
-        if (item.pauseRequested) throw const _Paused();
+        _throwIfStalled(item);
         await raf.writeFrom(chunk);
         seg.downloaded += chunk.length;
+        _noteBytesReceived(item, chunk.length);
         if (item.videoBytes <= 0) {
           // Unknown size: grow segment end as data arrives.
           seg.end = seg.start + seg.downloaded - 1;
@@ -2007,25 +2172,28 @@ class DownloadManager extends ChangeNotifier {
     var refreshes = 0;
     try {
       while (true) {
-        if (item.pauseRequested) throw const _Paused();
+        _throwIfStalled(item);
         final pos = seg.start + seg.downloaded;
         if (pos > seg.end) break;
         final chunkEnd = min(seg.end, pos + _chunkBytes - 1);
         // googlevideo: range goes in the query string (Range header chunks
         // 403 after ~16 MB); fbcdn: Range header as before.
-        final req = await client.getUrl(
-          Uri.parse(chunkUrlFor(item.url, pos, chunkEnd)),
-        );
+        final req = await client
+            .getUrl(Uri.parse(chunkUrlFor(item.url, pos, chunkEnd)))
+            .timeout(const Duration(seconds: 30));
         _applySessionHeaders(req, item.url);
         if (!isGoogleVideoUrl(item.url)) {
           req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
         }
-        final resp = await req.close();
+        final resp = await req.close().timeout(const Duration(seconds: 30));
         if (resp.statusCode != 206 &&
             !(resp.statusCode == 200 &&
                 (pos == 0 || isGoogleVideoUrl(item.url)))) {
           final code = resp.statusCode;
-          await resp.drain<void>().catchError((_) {});
+          await resp
+              .drain<void>()
+              .timeout(const Duration(seconds: 10))
+              .catchError((_) {});
           // Per-URL byte budget exhausted: get a fresh URL, retry same pos.
           if ((code == 403 || code == 410) &&
               refreshes < 30 &&
@@ -2038,12 +2206,13 @@ class DownloadManager extends ChangeNotifier {
           throw HttpException('HTTP $code');
         }
         await raf.setPosition(pos);
-        await for (final chunk in resp) {
-          if (item.pauseRequested) throw const _Paused();
+        await for (final chunk in resp.timeout(const Duration(seconds: 30))) {
+          _throwIfStalled(item);
           await limiter.acquire(chunk.length);
-          if (item.pauseRequested) throw const _Paused();
+          _throwIfStalled(item);
           await raf.writeFrom(chunk);
           seg.downloaded += chunk.length;
+          _noteBytesReceived(item, chunk.length);
           persist();
         }
         // googlevideo answers query-range chunks with 200; only a non-
@@ -2076,22 +2245,25 @@ class DownloadManager extends ChangeNotifier {
       var refreshes = 0;
       try {
         while (item.audioDownloaded < item.audioBytes) {
-          if (item.pauseRequested) throw const _Paused();
+          _throwIfStalled(item);
           final pos = item.audioDownloaded;
           final chunkEnd = min(item.audioBytes - 1, pos + _chunkBytes - 1);
-          final req = await client.getUrl(
-            Uri.parse(chunkUrlFor(item.audioUrl!, pos, chunkEnd)),
-          );
+          final req = await client
+              .getUrl(Uri.parse(chunkUrlFor(item.audioUrl!, pos, chunkEnd)))
+              .timeout(const Duration(seconds: 30));
           _applySessionHeaders(req, item.audioUrl!);
           if (!isGoogleVideoUrl(item.audioUrl!)) {
             req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
           }
-          final resp = await req.close();
+          final resp = await req.close().timeout(const Duration(seconds: 30));
           if (resp.statusCode != 206 &&
               !(resp.statusCode == 200 &&
                   (pos == 0 || isGoogleVideoUrl(item.audioUrl!)))) {
             final code = resp.statusCode;
-            await resp.drain<void>().catchError((_) {});
+            await resp
+                .drain<void>()
+                .timeout(const Duration(seconds: 10))
+                .catchError((_) {});
             if ((code == 403 || code == 410) &&
                 refreshes < 30 &&
                 !item.pauseRequested &&
@@ -2103,12 +2275,15 @@ class DownloadManager extends ChangeNotifier {
             throw HttpException('Audio download failed (HTTP $code)');
           }
           await raf.setPosition(pos);
-          await for (final chunk in resp) {
-            if (item.pauseRequested) throw const _Paused();
+          await for (final chunk in resp.timeout(
+            const Duration(seconds: 30),
+          )) {
+            _throwIfStalled(item);
             await limiter.acquire(chunk.length);
-            if (item.pauseRequested) throw const _Paused();
+            _throwIfStalled(item);
             await raf.writeFrom(chunk);
             item.audioDownloaded += chunk.length;
+            _noteBytesReceived(item, chunk.length);
             persist();
           }
           if (resp.statusCode == 200 && !isGoogleVideoUrl(item.audioUrl!)) {
@@ -2123,14 +2298,20 @@ class DownloadManager extends ChangeNotifier {
       }
       return;
     }
-    final req = await client.getUrl(Uri.parse(item.audioUrl!));
+    _throwIfStalled(item);
+    final req = await client
+        .getUrl(Uri.parse(item.audioUrl!))
+        .timeout(const Duration(seconds: 30));
     _applySessionHeaders(req, item.audioUrl!);
     if (existing > 0) {
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=$existing-');
     }
-    final resp = await req.close();
+    final resp = await req.close().timeout(const Duration(seconds: 30));
     if (resp.statusCode != 200 && resp.statusCode != 206) {
-      await resp.drain<void>().catchError((_) {});
+      await resp
+          .drain<void>()
+          .timeout(const Duration(seconds: 10))
+          .catchError((_) {});
       throw HttpException('Audio download failed (HTTP ${resp.statusCode})');
     }
     var append = existing > 0 && resp.statusCode == 206;
@@ -2149,12 +2330,13 @@ class DownloadManager extends ChangeNotifier {
       mode: append ? FileMode.append : FileMode.write,
     );
     try {
-      await for (final chunk in resp) {
-        if (item.pauseRequested) throw const _Paused();
+      await for (final chunk in resp.timeout(const Duration(seconds: 30))) {
+        _throwIfStalled(item);
         await limiter.acquire(chunk.length);
-        if (item.pauseRequested) throw const _Paused();
+        _throwIfStalled(item);
         sink.add(chunk);
         item.audioDownloaded += chunk.length;
+        _noteBytesReceived(item, chunk.length);
         persist();
       }
       await sink.flush();
@@ -2183,6 +2365,13 @@ class DownloadManager extends ChangeNotifier {
 
 class _Paused implements Exception {
   const _Paused();
+}
+
+/// Zero bytes received within the hard timeout (see _armZeroByteWatchdog).
+class _NoBytesTimeout implements Exception {
+  const _NoBytesTimeout();
+  @override
+  String toString() => noBytesTimeoutMessage();
 }
 
 /// Pre-download free-storage check failed; message is shown as-is.
@@ -2454,8 +2643,8 @@ class _DownloadsPageState extends State<DownloadsPage>
                             c == 'All'
                                 ? manager.t('all')
                                 : c == 'Completed'
-                                ? manager.t('completed')
-                                : c,
+                                    ? manager.t('completed')
+                                    : c,
                           ),
                           selected: _category == c,
                           onSelected: (_) => setState(() => _category = c),
@@ -2496,35 +2685,35 @@ class _DownloadsPageState extends State<DownloadsPage>
   }
 
   Widget _stat(String label, String value) => Column(
-    children: [
-      Text(
-        value,
-        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-      ),
-      Text(label, style: const TextStyle(fontSize: 12)),
-    ],
-  );
+        children: [
+          Text(
+            value,
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          ),
+          Text(label, style: const TextStyle(fontSize: 12)),
+        ],
+      );
 }
 
 Color categoryColor(String cat) => switch (cat) {
-  'Video' => Colors.red,
-  'Music' => Colors.purple,
-  'Images' => Colors.teal,
-  'Documents' => Colors.blue,
-  'Archives' => Colors.orange,
-  'Apps' => Colors.green,
-  _ => Colors.grey,
-};
+      'Video' => Colors.red,
+      'Music' => Colors.purple,
+      'Images' => Colors.teal,
+      'Documents' => Colors.blue,
+      'Archives' => Colors.orange,
+      'Apps' => Colors.green,
+      _ => Colors.grey,
+    };
 
 IconData categoryIcon(String cat) => switch (cat) {
-  'Video' => Icons.movie,
-  'Music' => Icons.music_note,
-  'Images' => Icons.image,
-  'Documents' => Icons.description,
-  'Archives' => Icons.folder_zip,
-  'Apps' => Icons.android,
-  _ => Icons.insert_drive_file,
-};
+      'Video' => Icons.movie,
+      'Music' => Icons.music_note,
+      'Images' => Icons.image,
+      'Documents' => Icons.description,
+      'Archives' => Icons.folder_zip,
+      'Apps' => Icons.android,
+      _ => Icons.insert_drive_file,
+    };
 
 class DownloadTile extends StatelessWidget {
   final DownloadItem item;
@@ -2534,14 +2723,18 @@ class DownloadTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final merging =
         item.phase == 'merging' && item.status == DlStatus.downloading;
+    final connecting =
+        item.phase == 'connecting' && item.status == DlStatus.downloading;
     final statusText = merging
         ? manager.t('merging')
-        : manager.t(item.status.name);
-    final sizeText = item.totalBytes > 0
-        ? '${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}'
+        : connecting
+            ? manager.t('connecting')
+            : manager.t(item.status.name);
+    final sizeText = item.displayTotalBytes > 0
+        ? '${formatBytes(item.downloadedBytes)} / ${formatBytes(item.displayTotalBytes)}'
         : formatBytes(item.downloadedBytes);
-    final extra = item.status == DlStatus.downloading && !merging
-        ? ' • ${formatSpeed(item.speedBps)} • ETA ${formatEta(item.totalBytes - item.downloadedBytes, item.speedBps)}'
+    final extra = item.status == DlStatus.downloading && !merging && !connecting
+        ? ' • ${formatSpeed(item.speedBps)} • ETA ${formatEta(item.displayTotalBytes - item.downloadedBytes, item.speedBps)}'
         : '';
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -2565,7 +2758,7 @@ class DownloadTile extends StatelessWidget {
             LinearProgressIndicator(
               value: item.status == DlStatus.completed
                   ? 1
-                  : (item.totalBytes > 0 ? item.progress : null),
+                  : (item.displayTotalBytes > 0 ? item.progress : null),
             ),
             const SizedBox(height: 4),
             Text(
@@ -2716,7 +2909,7 @@ class _PropertiesDialogState extends State<PropertiesDialog> {
             const SizedBox(height: 8),
             Text('${manager.t('status')}: ${manager.t(i.status.name)}'),
             Text(
-              '${manager.t('size')}: ${formatBytes(i.downloadedBytes)} / ${i.totalBytes > 0 ? formatBytes(i.totalBytes) : '?'}',
+              '${manager.t('size')}: ${formatBytes(i.downloadedBytes)} / ${i.displayTotalBytes > 0 ? formatBytes(i.displayTotalBytes) : '?'}',
             ),
             Text(
               '${manager.t('path')}: ${i.savePath ?? manager.saveDir?.path ?? ''}',
@@ -3099,6 +3292,16 @@ class SettingsPage extends StatelessWidget {
                 if (!v) manager.resumeAll();
               },
             ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(manager.t('parallelSegments')),
+              subtitle: Text(manager.t('parallelSegmentsHint')),
+              value: manager.parallelSegments,
+              onChanged: (v) {
+                manager.parallelSegments = v;
+                manager.saveSettings();
+              },
+            ),
             TextFormField(
               initialValue: manager.folderName,
               decoration: InputDecoration(
@@ -3195,7 +3398,7 @@ class SettingsPage extends StatelessWidget {
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.info_outline),
-              title: const Text('SS Download Manager v1.4.0'),
+              title: const Text('SS Download Manager v1.4.4'),
               subtitle: Text(manager.t('freeNote')),
             ),
           ],
@@ -3239,8 +3442,7 @@ Future<void> showTorrentDialog(BuildContext context, String url) async {
   } else if (choice == 'app') {
     var ok = false;
     try {
-      ok =
-          await systemChannel.invokeMethod<bool>('openExternal', {
+      ok = await systemChannel.invokeMethod<bool>('openExternal', {
             'url': url,
           }) ??
           false;
@@ -3437,9 +3639,8 @@ class _BrowserPageState extends State<BrowserPage> {
         'SsdmMedia',
         onMessageReceived: (msg) {
           try {
-            final list = (jsonDecode(msg.message) as List)
-                .map((e) => '$e')
-                .toList();
+            final list =
+                (jsonDecode(msg.message) as List).map((e) => '$e').toList();
             final before = _media.length;
             _media.addAll(list);
             if (_media.length != before && mounted) setState(() {});

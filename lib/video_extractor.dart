@@ -222,12 +222,17 @@ Future<void> ensureVisitorData() async {
     ..userAgent = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 '
         '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
   try {
-    final req = await client.getUrl(Uri.parse('https://www.youtube.com/'));
+    final req = await client
+        .getUrl(Uri.parse('https://www.youtube.com/'))
+        .timeout(const Duration(seconds: 10));
     final cookies = VideoSession.youtubeCookies;
     if (cookies != null) req.headers.set('Cookie', cookies);
     req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
-    final resp = await req.close();
-    final body = await resp.transform(utf8.decoder).join();
+    final resp = await req.close().timeout(const Duration(seconds: 10));
+    final body = await resp
+        .transform(utf8.decoder)
+        .join()
+        .timeout(const Duration(seconds: 10));
     if (resp.statusCode == 200) {
       VideoSession.setVisitorData(parseVisitorData(body));
     }
@@ -754,11 +759,13 @@ Future<VideoInfo> fetchYouTube(String url) async {
         ..connectionTimeout = const Duration(seconds: 20)
         ..userAgent = spec['userAgent']! as String;
       try {
-        final req = await client.postUrl(
-          Uri.parse(
-            'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-          ),
-        );
+        final req = await client
+            .postUrl(
+              Uri.parse(
+                'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+              ),
+            )
+            .timeout(const Duration(seconds: 20));
         req.headers.contentType = ContentType.json;
         req.headers.set('X-YouTube-Client-Name', spec['name']! as String);
         req.headers.set(
@@ -792,8 +799,11 @@ Future<VideoInfo> fetchYouTube(String url) async {
             'contentCheckOk': true,
           }),
         );
-        final resp = await req.close();
-        final body = await resp.transform(utf8.decoder).join();
+        final resp = await req.close().timeout(const Duration(seconds: 20));
+        final body = await resp
+            .transform(utf8.decoder)
+            .join()
+            .timeout(const Duration(seconds: 20));
         if (resp.statusCode != 200) {
           lastError = 'HTTP ${resp.statusCode}';
           continue; // retry IOS, or try the next client
@@ -992,17 +1002,25 @@ Future<String> _fetchHlsMaster(String url, String userAgent) async {
     ..connectionTimeout = const Duration(seconds: 20)
     ..userAgent = userAgent;
   try {
-    final req = await client.getUrl(Uri.parse(url));
+    final req = await client
+        .getUrl(Uri.parse(url))
+        .timeout(const Duration(seconds: 20));
     final cookies = VideoSession.youtubeCookies;
     if (cookies != null) req.headers.set('Cookie', cookies);
-    final resp = await req.close();
+    final resp = await req.close().timeout(const Duration(seconds: 20));
     if (resp.statusCode != 200) {
-      await resp.drain<void>().catchError((_) {});
+      await resp
+          .drain<void>()
+          .timeout(const Duration(seconds: 10))
+          .catchError((_) {});
       throw VideoExtractException(
         'HLS manifest request failed (HTTP ${resp.statusCode}).',
       );
     }
-    return await resp.transform(utf8.decoder).join();
+    return await resp
+        .transform(utf8.decoder)
+        .join()
+        .timeout(const Duration(seconds: 20));
   } finally {
     client.close(force: true);
   }
@@ -1112,19 +1130,24 @@ Future<String> _fetchHtml(String url) async {
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
             '(KHTML, like Gecko) Chrome/124.0 Safari/537.36';
   try {
-    final req = await client.getUrl(Uri.parse(url));
+    final req = await client
+        .getUrl(Uri.parse(url))
+        .timeout(const Duration(seconds: 20));
     req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
     req.headers.set(
       HttpHeaders.acceptHeader,
       'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     );
-    final resp = await req.close();
+    final resp = await req.close().timeout(const Duration(seconds: 20));
     if (resp.statusCode >= 400) {
       throw VideoExtractException(
         'Page request failed (HTTP ${resp.statusCode}).',
       );
     }
-    return await resp.transform(utf8.decoder).join();
+    return await resp
+        .transform(utf8.decoder)
+        .join()
+        .timeout(const Duration(seconds: 20));
   } on VideoExtractException {
     rethrow;
   } catch (e) {
