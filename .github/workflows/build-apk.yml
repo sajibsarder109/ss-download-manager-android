@@ -102,6 +102,20 @@ jobs:
           app.write_text(s)
           if "NewPipeExtractor:v0.26.5" not in app.read_text():
               sys.exit("ERROR: NewPipeExtractor dependency not added")
+          # R8: Rhino (via NewPipeExtractor) references java.beans.* which
+          # Android lacks; add dontwarn rules and wire proguard file.
+          rules = pathlib.Path("regen/android/app/proguard-rules.pro")
+          rules.write_text("-dontwarn java.beans.**\n-dontwarn org.mozilla.javascript.**\n-keep class org.schabi.newpipe.extractor.** { *; }\n")
+          s = app.read_text()
+          if "proguard-rules.pro" not in s:
+              s2 = s.replace('signingConfig = signingConfigs.getByName("release")',
+                             'signingConfig = signingConfigs.getByName("release")\n            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")', 1)
+              if s2 == s:
+                  # signing patch runs after this step; insert into release block instead
+                  s2 = s.replace("        release {", '        release {\n            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")', 1)
+              if s2 == s:
+                  sys.exit("ERROR: release buildType not found for proguard")
+              app.write_text(s2)
           print("NewPipeExtractor dependency configured")
           PYEOF
 
