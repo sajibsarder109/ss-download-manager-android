@@ -246,18 +246,18 @@ void main() {
     });
     test('matchFormat picks same height, closest fallback, best audio', () {
       VideoFormat v(int h) => VideoFormat(
-            label: '${h}p',
-            url: 'https://gv.example/$h',
-            height: h,
-            container: 'mp4',
-          );
+        label: '${h}p',
+        url: 'https://gv.example/$h',
+        height: h,
+        container: 'mp4',
+      );
       VideoFormat a(int kbps) => VideoFormat(
-            label: 'Audio $kbps',
-            url: 'https://gv.example/a$kbps',
-            bitrate: kbps * 1000,
-            container: 'm4a',
-            audioOnly: true,
-          );
+        label: 'Audio $kbps',
+        url: 'https://gv.example/a$kbps',
+        bitrate: kbps * 1000,
+        container: 'm4a',
+        audioOnly: true,
+      );
       final formats = [v(1080), v(720), v(360), a(64), a(128)];
       // Same height wins.
       expect(
@@ -354,7 +354,8 @@ https://gv.example/seg2.ts
       expect(parsed.durationSeconds, closeTo(12.5, 0.001));
     });
     test('parseGenericHtml finds mp4/m3u8', () {
-      const html = '<video src="https://cdn.example/a.mp4"></video>'
+      const html =
+          '<video src="https://cdn.example/a.mp4"></video>'
           '<script>var u="https://cdn.example/b.m3u8?tok=1";</script>';
       final formats = parseGenericHtml(html);
       expect(formats.length, 2);
@@ -528,9 +529,7 @@ https://gv.example/seg2.ts
   group('finalize helpers', () {
     test('safeFileLength returns 0 for missing file, size for real', () async {
       expect(await safeFileLength(File('/nonexistent/ssdm/x.part')), 0);
-      final f = File(
-        '${Directory.systemTemp.path}/ssdm_safe_len_test.bin',
-      );
+      final f = File('${Directory.systemTemp.path}/ssdm_safe_len_test.bin');
       await f.writeAsBytes([1, 2, 3, 4, 5]);
       expect(await safeFileLength(f), 5);
       await f.delete();
@@ -619,5 +618,25 @@ https://gv.example/seg2.ts
       final round = DownloadItem.fromJson(item.toJson());
       expect(round.finalBytes, 95);
     });
+  });
+
+  test('runHlsWorkers claims each segment exactly once', () async {
+    final todo = List.generate(50, (i) => i);
+    final seen = <int>[];
+    await runHlsWorkers(todo, 6, (index) async {
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+      seen.add(index);
+    }).timeout(const Duration(seconds: 5));
+    expect(seen.length, 50);
+    expect(seen.toSet().length, 50);
+    // Empty todo and single worker also terminate.
+    await runHlsWorkers(
+      const [],
+      6,
+      (_) async {},
+    ).timeout(const Duration(seconds: 5));
+    final one = <int>[];
+    await runHlsWorkers(const [3, 4], 1, (i) async => one.add(i));
+    expect(one, [3, 4]);
   });
 }
