@@ -235,6 +235,11 @@ const Map<String, Map<String, String>> kStrings = {
     'completedSnack': 'Download completed',
     'wifiBlocked': 'Waiting for Wi-Fi (Wi-Fi only is on)',
     'freeNote': 'Completely free. No serial, no trial, no popups.',
+    'ytLogin': 'YouTube login',
+    'ytLoggedIn': 'Logged in — downloads use your YouTube session',
+    'ytNotLoggedIn': 'Not logged in — some videos need login to download',
+    'ytLoginButton': 'Log in via Browser',
+    'ytClearLogin': 'Clear YouTube login',
   },
   'bn': {
     'appTitle': 'SS Download Manager',
@@ -307,6 +312,11 @@ const Map<String, Map<String, String>> kStrings = {
     'completedSnack': 'ডাউনলোড সম্পূর্ণ',
     'wifiBlocked': 'Wi-Fi-এর অপেক্ষায় (শুধু Wi-Fi চালু আছে)',
     'freeNote': 'সম্পূর্ণ ফ্রি। সিরিয়াল নেই, ট্রায়াল নেই, পপআপ নেই।',
+    'ytLogin': 'YouTube লগইন',
+    'ytLoggedIn': 'লগইন করা আছে — আপনার YouTube session ব্যবহার হবে',
+    'ytNotLoggedIn': 'লগইন নেই — কিছু ভিডিওতে লগইন লাগে',
+    'ytLoginButton': 'Browser দিয়ে লগইন করুন',
+    'ytClearLogin': 'YouTube লগইন মুছুন',
   },
 };
 
@@ -503,6 +513,13 @@ class DownloadManager extends ChangeNotifier {
   String? lastClipboardOffered;
   bool wifiOnly = false;
   bool wifiBlocked = false;
+
+  /// One-shot navigation requests consumed by HomePage/BrowserPage
+  /// (Settings "Log in via Browser" jumps to the Browser tab on YouTube).
+  int? requestedTab;
+  String? pendingBrowserUrl;
+
+  bool get youtubeLoggedIn => VideoSession.isLoggedIn;
   String folderName = 'SSDM';
   void Function(DownloadItem)? onItemCompleted;
   Timer? _persistTimer;
@@ -533,6 +550,26 @@ class DownloadManager extends ChangeNotifier {
     language = _prefs!.getString('language') ?? 'en';
     wifiOnly = _prefs!.getBool('wifiOnly') ?? false;
     folderName = _prefs!.getString('folderName') ?? 'SSDM';
+    // Restore the captured YouTube session (never logged).
+    VideoSession.youtubeCookies = _prefs!.getString('ytCookies');
+    VideoSession.visitorData = _prefs!.getString('ytVisitorData');
+    VideoSession.onChanged = () {
+      final p = _prefs;
+      if (p == null) return;
+      final cookies = VideoSession.youtubeCookies;
+      if (cookies == null) {
+        p.remove('ytCookies');
+      } else {
+        p.setString('ytCookies', cookies);
+      }
+      final visitor = VideoSession.visitorData;
+      if (visitor == null) {
+        p.remove('ytVisitorData');
+      } else {
+        p.setString('ytVisitorData', visitor);
+      }
+      notifyListeners();
+    };
     themeMode = switch (_prefs!.getString('theme')) {
       'light' => ThemeMode.light,
       'dark' => ThemeMode.dark,
@@ -578,6 +615,33 @@ class DownloadManager extends ChangeNotifier {
     await p.setString('theme', themeMode.name);
     await p.setBool('wifiOnly', wifiOnly);
     await p.setString('folderName', folderName);
+    notifyListeners();
+  }
+
+  /// Read YouTube cookies from the in-app browser's WebView store and,
+  /// when they carry a signed-in session, save them for the extractor /
+  /// engine. Called after youtube.com/google.com pages finish loading.
+  Future<void> captureYouTubeCookies() async {
+    try {
+      final cookies = await systemChannel.invokeMethod<String>('getCookies', {
+        'url': 'https://www.youtube.com',
+      });
+      if (isYouTubeLoggedInCookies(cookies)) {
+        VideoSession.setCookies(cookies);
+      }
+    } catch (_) {
+      // Platform without the method: login capture simply unavailable.
+    }
+  }
+
+  void clearYouTubeLogin() {
+    VideoSession.clear();
+    notifyListeners();
+  }
+
+  void openYouTubeLogin() {
+    requestedTab = 1;
+    pendingBrowserUrl = 'https://www.youtube.com';
     notifyListeners();
   }
 
@@ -843,6 +907,19 @@ class DownloadManager extends ChangeNotifier {
     }
   }
 
+  /// Attach the captured YouTube session cookies to googlevideo /
+  /// manifest / youtube requests so bot-walled media URLs open up.
+  void _applySessionHeaders(HttpClientRequest req, String url) {
+    final cookies = VideoSession.youtubeCookies;
+    if (cookies == null) return;
+    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    if (host.contains('googlevideo.com') ||
+        host.contains('youtube.com') ||
+        host.contains('youtu.be')) {
+      req.headers.set('Cookie', cookies);
+    }
+  }
+
   HttpClient _newClient(DownloadItem item) {
     final host = Uri.tryParse(item.url)?.host.toLowerCase() ?? '';
     final c = HttpClient()
@@ -910,6 +987,7 @@ class DownloadManager extends ChangeNotifier {
     bool retried = false,
   }) async {
     final req = await client.getUrl(Uri.parse(item.url));
+    _applySessionHeaders(req, item.url);
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
     final resp = await req.close();
     final disposition = resp.headers.value('content-disposition') ?? '';
@@ -1146,6 +1224,7 @@ class DownloadManager extends ChangeNotifier {
       final playlistUrl = audioStream ? item.audioUrl! : item.url;
       try {
         final req = await client.getUrl(Uri.parse(playlistUrl));
+        _applySessionHeaders(req, playlistUrl);
         final resp = await req.close();
         if (resp.statusCode != 200) {
           final code = resp.statusCode;
@@ -1293,6 +1372,7 @@ class DownloadManager extends ChangeNotifier {
         attempts++;
         try {
           final req = await client.getUrl(Uri.parse(segUrls[index]));
+          _applySessionHeaders(req, segUrls[index]);
           final resp = await req.close();
           if (resp.statusCode != 200) {
             final code = resp.statusCode;
@@ -1409,6 +1489,7 @@ class DownloadManager extends ChangeNotifier {
       return;
     }
     final req = await client.getUrl(Uri.parse(item.url));
+    _applySessionHeaders(req, item.url);
     final useRange = acceptRanges && item.videoBytes > 0;
     if (useRange) {
       req.headers.set(
@@ -1470,6 +1551,7 @@ class DownloadManager extends ChangeNotifier {
         final req = await client.getUrl(
           Uri.parse(chunkUrlFor(item.url, pos, chunkEnd)),
         );
+        _applySessionHeaders(req, item.url);
         if (!isGoogleVideoUrl(item.url)) {
           req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
         }
@@ -1536,6 +1618,7 @@ class DownloadManager extends ChangeNotifier {
           final req = await client.getUrl(
             Uri.parse(chunkUrlFor(item.audioUrl!, pos, chunkEnd)),
           );
+          _applySessionHeaders(req, item.audioUrl!);
           if (!isGoogleVideoUrl(item.audioUrl!)) {
             req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
           }
@@ -1577,6 +1660,7 @@ class DownloadManager extends ChangeNotifier {
       return;
     }
     final req = await client.getUrl(Uri.parse(item.audioUrl!));
+    _applySessionHeaders(req, item.audioUrl!);
     if (existing > 0) {
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=$existing-');
     }
@@ -2610,6 +2694,31 @@ class SettingsPage extends StatelessWidget {
             const SizedBox(height: 24),
             ListTile(
               contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.account_circle),
+              title: Text(manager.t('ytLogin')),
+              subtitle: Text(
+                manager.youtubeLoggedIn
+                    ? manager.t('ytLoggedIn')
+                    : manager.t('ytNotLoggedIn'),
+              ),
+            ),
+            Row(
+              children: [
+                FilledButton(
+                  onPressed: manager.openYouTubeLogin,
+                  child: Text(manager.t('ytLoginButton')),
+                ),
+                const SizedBox(width: 12),
+                if (manager.youtubeLoggedIn)
+                  OutlinedButton(
+                    onPressed: manager.clearYouTubeLogin,
+                    child: Text(manager.t('ytClearLogin')),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.folder),
               title: Text(manager.t('saveFolder')),
               subtitle: Text(manager.saveDir?.path ?? ''),
@@ -2618,7 +2727,7 @@ class SettingsPage extends StatelessWidget {
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.info_outline),
-              title: const Text('SS Download Manager v1.0.0'),
+              title: const Text('SS Download Manager v1.4.0'),
               subtitle: Text(manager.t('freeNote')),
             ),
           ],
@@ -2773,30 +2882,41 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: manager,
-      builder: (context, _) => Scaffold(
-        body: IndexedStack(
-          index: _tab,
-          children: const [DownloadsPage(), BrowserPage(), SettingsPage()],
-        ),
-        bottomNavigationBar: NavigationBar(
-          selectedIndex: _tab,
-          onDestinationSelected: (i) => setState(() => _tab = i),
-          destinations: [
-            NavigationDestination(
-              icon: const Icon(Icons.download),
-              label: manager.t('downloads'),
-            ),
-            NavigationDestination(
-              icon: const Icon(Icons.language),
-              label: manager.t('browser'),
-            ),
-            NavigationDestination(
-              icon: const Icon(Icons.settings),
-              label: manager.t('settings'),
-            ),
-          ],
-        ),
-      ),
+      builder: (context, _) {
+        final requested = manager.requestedTab;
+        if (requested != null) {
+          manager.requestedTab = null;
+          if (requested != _tab) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) setState(() => _tab = requested);
+            });
+          }
+        }
+        return Scaffold(
+          body: IndexedStack(
+            index: _tab,
+            children: const [DownloadsPage(), BrowserPage(), SettingsPage()],
+          ),
+          bottomNavigationBar: NavigationBar(
+            selectedIndex: _tab,
+            onDestinationSelected: (i) => setState(() => _tab = i),
+            destinations: [
+              NavigationDestination(
+                icon: const Icon(Icons.download),
+                label: manager.t('downloads'),
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.language),
+                label: manager.t('browser'),
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.settings),
+                label: manager.t('settings'),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
@@ -2875,6 +2995,10 @@ class _BrowserPageState extends State<BrowserPage> {
           onPageFinished: (url) {
             _currentUrl = url;
             _sniff();
+            final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+            if (host.contains('youtube.com') || host.contains('google.com')) {
+              manager.captureYouTubeCookies();
+            }
           },
           onUrlChange: (change) {
             final url = change.url ?? '';
@@ -2984,6 +3108,13 @@ class _BrowserPageState extends State<BrowserPage> {
 
   @override
   Widget build(BuildContext context) {
+    final pending = manager.pendingBrowserUrl;
+    if (pending != null) {
+      manager.pendingBrowserUrl = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _controller.loadRequest(Uri.parse(pending));
+      });
+    }
     final showFab = _isVideoPage || _media.isNotEmpty;
     return Scaffold(
       appBar: AppBar(

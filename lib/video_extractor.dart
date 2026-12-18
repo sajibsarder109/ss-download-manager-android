@@ -16,6 +16,9 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
+
 class VideoFormat {
   final String label; // e.g. "720p • MP4" or "Audio only • M4A"
   final String url;
@@ -128,6 +131,111 @@ class VideoExtractException implements Exception {
   VideoExtractException(this.message);
   @override
   String toString() => message;
+}
+
+/// Platform channel shared with the download engine / browser tab.
+const ssdmSystemChannel = MethodChannel('ssdm/system');
+
+/// The user's own YouTube session, captured from the in-app browser after
+/// they log in there. Some videos are bot-walled for anonymous InnerTube
+/// clients (VISIONOS LOGIN_REQUIRED, IOS returns no HLS manifest), so the
+/// extractor sends these cookies + visitorData to act as the signed-in
+/// user. Cookie values are never logged. Persistence is wired by
+/// DownloadManager via [onChanged] (SharedPreferences keys ytCookies /
+/// ytVisitorData).
+class VideoSession {
+  static String? youtubeCookies;
+  static String? visitorData;
+
+  /// Called whenever cookies/visitorData change so the app can persist.
+  static void Function()? onChanged;
+
+  static bool get isLoggedIn => isYouTubeLoggedInCookies(youtubeCookies);
+
+  static void setCookies(String? cookies) {
+    final value =
+        (cookies == null || cookies.trim().isEmpty) ? null : cookies.trim();
+    if (value == youtubeCookies) return;
+    youtubeCookies = value;
+    onChanged?.call();
+  }
+
+  static void setVisitorData(String? data) {
+    final value = (data == null || data.trim().isEmpty) ? null : data.trim();
+    if (value == visitorData) return;
+    visitorData = value;
+    onChanged?.call();
+  }
+
+  static void clear() {
+    youtubeCookies = null;
+    visitorData = null;
+    onChanged?.call();
+  }
+}
+
+/// True when a Cookie header string carries a signed-in YouTube session
+/// (SAPISID / __Secure-3PAPISID are only set after login). Pure/testable.
+bool isYouTubeLoggedInCookies(String? cookies) {
+  if (cookies == null || cookies.isEmpty) return false;
+  return cookies.contains('SAPISID=') || cookies.contains('__Secure-3PAPISID=');
+}
+
+/// Extract VISITOR_DATA from a YouTube page's ytcfg blob. Pure/testable.
+String? parseVisitorData(String html) {
+  final m = RegExp(r'"VISITOR_DATA"\s*:\s*"([^"]+)"').firstMatch(html) ??
+      RegExp(r'"visitorData"\s*:\s*"([^"]+)"').firstMatch(html);
+  final value = m?.group(1)?.trim();
+  return (value == null || value.isEmpty) ? null : value;
+}
+
+String? _cookieValue(String cookies, String name) {
+  for (final part in cookies.split(';')) {
+    final eq = part.indexOf('=');
+    if (eq > 0 && part.substring(0, eq).trim() == name) {
+      return part.substring(eq + 1).trim();
+    }
+  }
+  return null;
+}
+
+/// SAPISIDHASH Authorization header value for authenticated InnerTube
+/// requests, or null when no SAPISID cookie is present.
+String? sapisidHashHeader(String? cookies, {int? timestampSeconds}) {
+  if (cookies == null) return null;
+  final sapisid = _cookieValue(cookies, 'SAPISID') ??
+      _cookieValue(cookies, '__Secure-3PAPISID');
+  if (sapisid == null || sapisid.isEmpty) return null;
+  final ts = timestampSeconds ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  final digest = sha1.convert(
+    utf8.encode('$ts $sapisid https://www.youtube.com'),
+  );
+  return 'SAPISIDHASH ${ts}_$digest';
+}
+
+/// Fetch + cache visitorData once (bot-wall requests fare better with a
+/// stable visitor identity). Best-effort: failures leave it null.
+Future<void> ensureVisitorData() async {
+  if (VideoSession.visitorData != null) return;
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15)
+    ..userAgent = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
+  try {
+    final req = await client.getUrl(Uri.parse('https://www.youtube.com/'));
+    final cookies = VideoSession.youtubeCookies;
+    if (cookies != null) req.headers.set('Cookie', cookies);
+    req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+    final resp = await req.close();
+    final body = await resp.transform(utf8.decoder).join();
+    if (resp.statusCode == 200) {
+      VideoSession.setVisitorData(parseVisitorData(body));
+    }
+  } catch (_) {
+    // Anonymous extraction may still work; never block on this.
+  } finally {
+    client.close(force: true);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -258,9 +366,8 @@ VideoInfo parseYouTubePlayerResponse(
       if (mime.contains('mp4') && isAudio) container = 'm4a';
       final String label;
       if (isAudio) {
-        final kbps = bitrate != null
-            ? ' • ${(bitrate / 1000).round()} kbps'
-            : '';
+        final kbps =
+            bitrate != null ? ' • ${(bitrate / 1000).round()} kbps' : '';
         label = 'Audio only$kbps • ${container.toUpperCase()}';
       } else {
         final q = qualityLabel ?? (height != null ? '${height}p' : 'Video');
@@ -557,8 +664,7 @@ VideoInfo? parseHlsMaster(
 const _youTubeClients = <Map<String, Object>>[
   {
     'name': '101',
-    'userAgent':
-        'com.google.visionos.youtube/1.02 (RealityDevice14,1; U; CPU '
+    'userAgent': 'com.google.visionos.youtube/1.02 (RealityDevice14,1; U; CPU '
         'visionOS 2_0 like Mac OS X;)',
     'client': {
       'clientName': 'VISIONOS',
@@ -575,7 +681,7 @@ const _youTubeClients = <Map<String, Object>>[
     'name': '5',
     'userAgent':
         'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 '
-        'like Mac OS X;)',
+            'like Mac OS X;)',
     'client': {
       'clientName': 'IOS',
       'clientVersion': '20.10.4',
@@ -589,8 +695,7 @@ const _youTubeClients = <Map<String, Object>>[
   },
   {
     'name': '28',
-    'userAgent':
-        'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; '
+    'userAgent': 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; '
         'Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
     'client': {
       'clientName': 'ANDROID_VR',
@@ -627,6 +732,7 @@ Future<VideoInfo> fetchYouTube(String url) async {
   if (id == null) {
     throw VideoExtractException('Not a valid YouTube video link.');
   }
+  await ensureVisitorData();
   Object? lastError;
   // Adaptive (direct-URL) result kept as fallback while other clients are
   // still tried for an HLS manifest, which downloads without the ~32 MB
@@ -659,10 +765,26 @@ Future<VideoInfo> fetchYouTube(String url) async {
           'X-YouTube-Client-Version',
           clientContext['clientVersion']! as String,
         );
+        // Act as the signed-in user when a browser session was captured:
+        // bot-walled videos (LOGIN_REQUIRED / no HLS) often open up then.
+        final cookies = VideoSession.youtubeCookies;
+        if (cookies != null) {
+          req.headers.set('Cookie', cookies);
+          final auth = sapisidHashHeader(cookies);
+          if (auth != null) {
+            req.headers.set('Authorization', auth);
+            req.headers.set('X-Origin', 'https://www.youtube.com');
+          }
+        }
+        final clientWithVisitor = <String, Object>{
+          ...clientContext,
+          if (VideoSession.visitorData != null)
+            'visitorData': VideoSession.visitorData!,
+        };
         req.write(
           jsonEncode({
             'videoId': id,
-            'context': {'client': clientContext},
+            'context': {'client': clientWithVisitor},
             'playbackContext': {
               'contentPlaybackContext': {'html5Preference': 'HTML5_PREF_WANTS'},
             },
@@ -723,11 +845,143 @@ Future<VideoInfo> fetchYouTube(String url) async {
       }
     }
   }
+  // No HLS from any InnerTube client. Try NewPipeExtractor (native,
+  // maintained extraction incl. cipher solving) before settling for the
+  // adaptive direct URLs that 403 after ~8-32 MB.
+  final newPipe = await _fetchViaNewPipe(url);
+  if (newPipe != null) return newPipe;
   if (adaptiveFallback != null) return adaptiveFallback;
-  if (lastError is VideoExtractException) throw lastError;
+  final loginHint = VideoSession.isLoggedIn
+      ? ''
+      : ' Log in to YouTube in the Browser tab, then try again. / '
+          'Browser ট্যাবে YouTube-এ লগইন করে আবার চেষ্টা করুন।';
+  if (lastError is VideoExtractException) {
+    throw VideoExtractException('${lastError.message}$loginHint');
+  }
   throw VideoExtractException(
     'YouTube request failed ($lastError). '
-    'Please check your connection and try again.',
+    'Please check your connection and try again.$loginHint',
+  );
+}
+
+/// NewPipeExtractor fallback via the Android platform channel. Returns
+/// null when the channel is unavailable (tests/desktop) or extraction
+/// fails, so callers can fall back to InnerTube adaptive formats.
+Future<VideoInfo?> _fetchViaNewPipe(String url) async {
+  try {
+    final result = await ssdmSystemChannel
+        .invokeMapMethod<String, dynamic>('extractYouTube', {
+      'url': url,
+      'cookies': VideoSession.youtubeCookies,
+    }).timeout(const Duration(seconds: 90));
+    if (result == null) return null;
+    // Prefer its HLS manifest when present (segment downloads, no 403
+    // byte budget); otherwise map the adaptive streams.
+    final hlsUrl = result['hlsUrl'] as String?;
+    if (hlsUrl != null && hlsUrl.isNotEmpty) {
+      try {
+        final master = await _fetchHlsMaster(
+          hlsUrl,
+          'com.google.visionos.youtube/1.02 (RealityDevice14,1; U; CPU '
+          'visionOS 2_0 like Mac OS X;)',
+        );
+        final info = parseHlsMaster(
+          master,
+          title: (result['title'] as String?)?.trim() ?? '',
+          pageUrl: url,
+          baseUrl: hlsUrl,
+          durationSeconds: (result['duration'] as num?)?.toInt() ?? 0,
+        );
+        if (info != null) return info;
+      } catch (_) {
+        // Fall through to stream mapping below.
+      }
+    }
+    return parseNewPipeResult(result, pageUrl: url);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Map a NewPipeExtractor channel result to [VideoInfo]. Video-only
+/// streams are paired with the best M4A audio for muxing; labels carry
+/// the same 'may stop (no HLS)' warning as InnerTube adaptive formats.
+/// Pure/testable; returns null when no usable stream is present.
+VideoInfo? parseNewPipeResult(
+  Map<String, dynamic> result, {
+  required String pageUrl,
+}) {
+  List<Map<String, dynamic>> streamsOf(String key) =>
+      ((result[key] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => e.cast<String, dynamic>())
+          .where((e) => (e['url'] as String?)?.isNotEmpty ?? false)
+          .toList();
+  final audioStreams = streamsOf('audioStreams');
+  Map<String, dynamic>? bestAudio;
+  for (final a in audioStreams) {
+    final format = '${a['format'] ?? ''}'.toUpperCase();
+    final bitrate = (a['bitrate'] as num?)?.toInt() ?? 0;
+    final bestBitrate = (bestAudio?['bitrate'] as num?)?.toInt() ?? -1;
+    // Prefer M4A (muxes into MP4); among those, highest bitrate.
+    final score = (format.contains('M4A') ? 1 << 30 : 0) + bitrate;
+    final bestScore =
+        ('${bestAudio?['format'] ?? ''}'.toUpperCase().contains('M4A')
+                ? 1 << 30
+                : 0) +
+            bestBitrate;
+    if (bestAudio == null || score > bestScore) bestAudio = a;
+  }
+  final formats = <VideoFormat>[];
+  final seenHeights = <int>{};
+  final videos = streamsOf('videoStreams')
+    ..sort(
+      (a, b) => ((b['height'] as num?)?.toInt() ?? 0).compareTo(
+        (a['height'] as num?)?.toInt() ?? 0,
+      ),
+    );
+  for (final v in videos) {
+    final height = (v['height'] as num?)?.toInt();
+    if (height == null || height <= 0 || !seenHeights.add(height)) continue;
+    final format = '${v['format'] ?? ''}'.toUpperCase();
+    final container = format.contains('WEBM') ? 'webm' : 'mp4';
+    final videoOnly = v['isVideoOnly'] == true;
+    formats.add(
+      VideoFormat(
+        label: '${height}p • ${container.toUpperCase()}'
+            '${videoOnly && bestAudio != null ? ' • with audio' : ''}'
+            ' • may stop (no HLS)',
+        url: v['url'] as String,
+        height: height,
+        fps: (v['fps'] as num?)?.toInt(),
+        bitrate: (v['bitrate'] as num?)?.toInt(),
+        container: container,
+        hasAudio: !videoOnly || bestAudio != null,
+        audioUrl: videoOnly ? (bestAudio?['url'] as String?) : null,
+      ),
+    );
+  }
+  if (bestAudio != null) {
+    final bitrate = (bestAudio['bitrate'] as num?)?.toInt();
+    formats.add(
+      VideoFormat(
+        label:
+            'Audio only${bitrate != null && bitrate > 0 ? ' • ${(bitrate / 1000).round()} kbps' : ''} • M4A',
+        url: bestAudio['url'] as String,
+        bitrate: bitrate,
+        container: 'm4a',
+        audioOnly: true,
+      ),
+    );
+  }
+  if (formats.isEmpty) return null;
+  final title = (result['title'] as String?)?.trim();
+  return VideoInfo(
+    title: (title == null || title.isEmpty) ? 'YouTube video' : title,
+    source: 'YouTube',
+    formats: formats,
+    pageUrl: pageUrl,
+    durationSeconds: (result['duration'] as num?)?.toInt() ?? 0,
   );
 }
 
@@ -739,6 +993,8 @@ Future<String> _fetchHlsMaster(String url, String userAgent) async {
     ..userAgent = userAgent;
   try {
     final req = await client.getUrl(Uri.parse(url));
+    final cookies = VideoSession.youtubeCookies;
+    if (cookies != null) req.headers.set('Cookie', cookies);
     final resp = await req.close();
     if (resp.statusCode != 200) {
       await resp.drain<void>().catchError((_) {});
@@ -854,7 +1110,7 @@ Future<String> _fetchHtml(String url) async {
     ..connectionTimeout = const Duration(seconds: 20)
     ..userAgent =
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-        '(KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+            '(KHTML, like Gecko) Chrome/124.0 Safari/537.36';
   try {
     final req = await client.getUrl(Uri.parse(url));
     req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
