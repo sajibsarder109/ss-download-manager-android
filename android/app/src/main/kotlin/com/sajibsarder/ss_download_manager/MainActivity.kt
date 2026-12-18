@@ -21,6 +21,16 @@ import android.media.MediaMuxer
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.webkit.CookieManager
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.downloader.Downloader
+import org.schabi.newpipe.extractor.downloader.Request
+import org.schabi.newpipe.extractor.downloader.Response
+import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.VideoStream
+import java.net.HttpURLConnection
+import java.net.URL
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -59,6 +69,35 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "isWifi" -> result.success(isWifiConnected())
+                    "getCookies" -> {
+                        val url = call.argument<String>("url")
+                        result.success(
+                            try {
+                                if (url == null) null
+                                else CookieManager.getInstance().getCookie(url)
+                            } catch (e: Exception) {
+                                null
+                            }
+                        )
+                    }
+                    "extractYouTube" -> {
+                        val url = call.argument<String>("url")
+                        val cookies = call.argument<String>("cookies")
+                        if (url == null) {
+                            result.success(null)
+                        } else {
+                            // Extraction does network I/O + cipher solving:
+                            // background thread, answer on the UI thread.
+                            Thread {
+                                val extracted = try {
+                                    extractYouTube(url, cookies)
+                                } catch (e: Exception) {
+                                    null
+                                }
+                                runOnUiThread { result.success(extracted) }
+                            }.start()
+                        }
+                    }
                     "startDownloadService" -> {
                         val text = call.argument<String>("text") ?: "Downloading…"
                         val percent = call.argument<Int>("percent") ?: -1
@@ -508,4 +547,145 @@ class DownloadService : Service() {
         private const val CHANNEL_ID = "downloads"
         private const val NOTIFICATION_ID = 48765
     }
+}
+
+/**
+ * NewPipeExtractor [Downloader] backed by [HttpURLConnection].
+ * Carries the user's captured YouTube cookies (when set) on
+ * youtube/google hosts so bot-walled videos can be extracted as the
+ * signed-in user. Cookie values are never logged.
+ */
+private class SsdmDownloader : Downloader() {
+    @Volatile
+    var cookies: String? = null
+
+    override fun execute(request: Request): Response {
+        val connection = URL(request.url()).openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = request.httpMethod()
+            connection.connectTimeout = 30000
+            connection.readTimeout = 30000
+            connection.instanceFollowRedirects = true
+            var hasUserAgent = false
+            var hasCookie = false
+            for ((name, values) in request.headers()) {
+                if (name.equals("User-Agent", ignoreCase = true)) {
+                    hasUserAgent = true
+                }
+                if (name.equals("Cookie", ignoreCase = true)) {
+                    hasCookie = true
+                }
+                for (value in values) {
+                    connection.addRequestProperty(name, value)
+                }
+            }
+            if (!hasUserAgent) {
+                connection.setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) " +
+                        "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                        "Chrome/124.0 Mobile Safari/537.36"
+                )
+            }
+            val sessionCookies = cookies
+            val host = connection.url.host.lowercase()
+            if (!hasCookie && sessionCookies != null &&
+                (host.contains("youtube.com") || host.contains("google.com") ||
+                    host.contains("googlevideo.com"))
+            ) {
+                connection.setRequestProperty("Cookie", sessionCookies)
+            }
+            val data = request.dataToSend()
+            if (data != null && data.isNotEmpty()) {
+                connection.doOutput = true
+                connection.outputStream.use { it.write(data) }
+            }
+            val code = connection.responseCode
+            val stream = try {
+                connection.inputStream
+            } catch (e: Exception) {
+                connection.errorStream
+            }
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use {
+                it.readText()
+            } ?: ""
+            val headers = HashMap<String, List<String>>()
+            for ((name, values) in connection.headerFields) {
+                if (name != null) headers[name] = values
+            }
+            return Response(
+                code,
+                connection.responseMessage ?: "",
+                headers,
+                body,
+                connection.url.toString()
+            )
+        } finally {
+            connection.disconnect()
+        }
+    }
+}
+
+private val ssdmDownloader = SsdmDownloader()
+private var newPipeInitialized = false
+
+/**
+ * Extract YouTube streams with NewPipeExtractor. Returns a channel map
+ * {title, duration, hlsUrl, videoStreams, audioStreams} or null on any
+ * failure (caller falls back to InnerTube adaptive formats).
+ */
+private fun extractYouTube(url: String, cookies: String?): Map<String, Any?>? {
+    ssdmDownloader.cookies = cookies
+    synchronized(ssdmDownloader) {
+        if (!newPipeInitialized) {
+            NewPipe.init(ssdmDownloader)
+            newPipeInitialized = true
+        }
+    }
+    val extractor = ServiceList.YouTube.getStreamExtractor(url)
+    extractor.fetchPage()
+
+    fun videoMap(stream: VideoStream): Map<String, Any?> = mapOf(
+        "url" to stream.url,
+        "height" to stream.height,
+        "bitrate" to stream.bitrate,
+        "fps" to stream.fps,
+        "format" to stream.format?.name,
+        "codec" to stream.codec,
+        "isVideoOnly" to stream.isVideoOnly,
+        "resolution" to stream.resolution
+    )
+
+    fun audioMap(stream: AudioStream): Map<String, Any?> = mapOf(
+        "url" to stream.url,
+        "bitrate" to stream.averageBitrate,
+        "format" to stream.format?.name,
+        "codec" to stream.codec
+    )
+
+    val videos = LinkedHashMap<String, Map<String, Any?>>()
+    for (stream in extractor.videoOnlyStreams) {
+        if (stream.url.isNotEmpty()) videos[stream.url] = videoMap(stream)
+    }
+    for (stream in extractor.videoStreams) {
+        if (stream.url.isNotEmpty()) videos[stream.url] = videoMap(stream)
+    }
+    val audios = extractor.audioStreams
+        .filter { it.url.isNotEmpty() }
+        .map { audioMap(it) }
+    val hlsUrl = try {
+        extractor.hlsUrl
+    } catch (e: Exception) {
+        null
+    }
+    if (videos.isEmpty() && audios.isEmpty() && hlsUrl.isNullOrEmpty()) {
+        return null
+    }
+    return mapOf(
+        "title" to extractor.name,
+        "duration" to extractor.length,
+        "hlsUrl" to hlsUrl,
+        "videoStreams" to videos.values.toList(),
+        "audioStreams" to audios
+    )
 }
