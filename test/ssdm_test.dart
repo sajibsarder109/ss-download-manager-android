@@ -330,6 +330,32 @@ https://gv.example/v720.m3u8
         isNull,
       );
     });
+    test('parseHlsMaster prefers 60fps over higher-bandwidth 30fps', () {
+      const master = '''
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",URI="https://gv.example/a.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=30,AUDIO="234"
+https://gv.example/v1080p30.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,CODECS="avc1.64002a,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=60,AUDIO="234"
+https://gv.example/v1080p60.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,CODECS="avc1.640020,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=60,AUDIO="234"
+https://gv.example/v720p60.m3u8
+''';
+      final info = parseHlsMaster(master, title: 'x', pageUrl: '');
+      final videos = info!.formats.where((f) => !f.audioOnly).toList();
+      expect(videos.first.url, 'https://gv.example/v1080p60.m3u8');
+      expect(videos.first.fps, 60);
+      expect(videos.first.label, '1080p60 • MP4 • with audio');
+      expect(videos[1].label, '720p60 • MP4 • with audio');
+      // Refresh matching keeps 60fps at the chosen height.
+      final matched = matchFormat(
+        info.formats,
+        height: 1080,
+        fps: 60,
+        audioOnly: false,
+      );
+      expect(matched?.fps, 60);
+    });
     test('parseHlsSegments urls + duration, relative resolved', () {
       const playlist = '''
 #EXTM3U
@@ -761,8 +787,9 @@ media.mp4
         firstAudioUs: 10012000,
       );
       expect(same.alignedPerTrack, isFalse);
-      expect(same.videoOriginUs, 10012000);
-      expect(same.audioOriginUs, 10012000);
+      // Both origins carry the B-frame headroom shift.
+      expect(same.videoOriginUs, 10012000 - muxPtsShiftUs);
+      expect(same.audioOriginUs, 10012000 - muxPtsShiftUs);
       // Video TS at 10.03 s, raw-ADTS audio at 0: per-track alignment,
       // both start at 0 instead of video parked 10 s late.
       final adts = muxTimestampOrigins(
@@ -770,8 +797,8 @@ media.mp4
         firstAudioUs: 0,
       );
       expect(adts.alignedPerTrack, isTrue);
-      expect(adts.videoOriginUs, 10033333);
-      expect(adts.audioOriginUs, 0);
+      expect(adts.videoOriginUs, 10033333 - muxPtsShiftUs);
+      expect(adts.audioOriginUs, -muxPtsShiftUs);
       // Audio clock an hour ahead: per-track, audio starts at 0, not
       // 3600 s into the movie (the silent-whole-movie case).
       final late = muxTimestampOrigins(
@@ -779,12 +806,41 @@ media.mp4
         firstAudioUs: 3610033333,
       );
       expect(late.alignedPerTrack, isTrue);
-      expect(late.audioOriginUs, 3610033333);
+      expect(late.audioOriginUs, 3610033333 - muxPtsShiftUs);
       // Unknown first PTS (-1): per-track, origin 0 until first sample.
       final unknown = muxTimestampOrigins(firstVideoUs: -1, firstAudioUs: -1);
       expect(unknown.alignedPerTrack, isTrue);
-      expect(unknown.videoOriginUs, 0);
-      expect(unknown.audioOriginUs, 0);
+      expect(unknown.videoOriginUs, -muxPtsShiftUs);
+      expect(unknown.audioOriginUs, -muxPtsShiftUs);
+    });
+    test('B-frame PTS deltas preserved, not bunched (stutter fix)', () {
+      // Decode-order PTS (us) for 30 fps with B-frames: I,P,B,B,B,P...
+      const raw = [
+        66000, 200000, 100000, 133000, 166000, // I P B B B
+        333000, 233000, 266000, 300000, // P B B B
+      ];
+      final origins = muxTimestampOrigins(
+        firstVideoUs: raw.first,
+        firstAudioUs: 0,
+      );
+      final written = [
+        for (final r in raw)
+          muxVideoPtsUs(rawUs: r, originUs: origins.videoOriginUs),
+      ];
+      // Every delta survives exactly; presentation order is even 33ms
+      // steps. The old lastUs+1 clamp bunched B-frames onto the
+      // P-frame timestamp (134000, 134001, 134002...) -> GOP bursts.
+      for (var i = 1; i < raw.length; i++) {
+        expect(written[i] - written[i - 1], raw[i] - raw[i - 1]);
+      }
+      final sorted = [...written]..sort();
+      // Common origin (audio at 0) + shift: first frame at 66ms+250ms.
+      expect(sorted.first, muxPtsShiftUs + 66000);
+      for (var i = 1; i < sorted.length; i++) {
+        expect(sorted[i] - sorted[i - 1], inInclusiveRange(33000, 34000));
+      }
+      // No negative/clamped timestamps despite PTS stepping back.
+      expect(written.every((w) => w >= 0), isTrue);
     });
     test('hlsCountersNeedReset only when counters claim done over empty', () {
       expect(hlsCountersNeedReset(doneCount: 10, onDiskBytes: 0), isTrue);
