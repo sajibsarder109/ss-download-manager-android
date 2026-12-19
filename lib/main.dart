@@ -81,32 +81,172 @@ Future<int> safeFileLength(File file) async {
 int chooseFinalBytes({required int actualBytes, required int knownBytes}) =>
     actualBytes > 0 ? actualBytes : knownBytes;
 
+/// AAC sample rates by sampling-frequency index (ISO/IEC 14496-3).
+const aacSampleRates = [
+  96000, 88200, 64000, 48000, 44100, 32000,
+  24000, 22050, 16000, 12000, 11025, 8000, 7350,
+];
+
+/// 2-byte AudioSpecificConfig for AAC (default LC, object type 2), the
+/// csd-0 an MP4 audio track needs. Null for an unsupported sample rate.
+/// Mirrored in MainActivity.kt (cleanAudioFormat); tested here because
+/// the Kotlin side cannot run under flutter test. E.g. 48 kHz stereo LC
+/// is 0x1190 and 44.1 kHz stereo LC is 0x1210.
+List<int>? aacAudioSpecificConfig({
+  required int sampleRate,
+  required int channels,
+  int profile = 2,
+}) {
+  final index = aacSampleRates.indexOf(sampleRate);
+  if (index < 0 || channels < 1 || channels > 7) return null;
+  return [
+    (profile << 3) | (index >> 1),
+    ((index & 1) << 7) | (channels << 3),
+  ];
+}
+
+/// One ADTS frame inside a sample: byte [offset], [headerSize] (7, or 9
+/// with CRC) and total [frameLength] including the header.
+typedef AdtsFrame = ({int offset, int headerSize, int frameLength});
+
+/// Parse [bytes] as a chain of ADTS frames that EXACTLY covers the whole
+/// sample, or return null when it is not ADTS-framed. Separate HLS audio
+/// renditions are often raw ADTS (.aac segments) and Android's extractor
+/// can hand the muxer samples still carrying ADTS headers (is-adts=1);
+/// writing those verbatim into MP4, whose AAC samples must be raw access
+/// units, yields a track players cannot decode — Completed, but silent
+/// (v1.4.6). Exact-cover parsing makes a false positive on raw AAC
+/// negligible. Mirrored in MainActivity.kt (adtsFrameChain).
+List<AdtsFrame>? adtsFrameChain(List<int> bytes) {
+  if (bytes.length < 7) return null;
+  final frames = <AdtsFrame>[];
+  var offset = 0;
+  while (offset < bytes.length) {
+    if (offset + 7 > bytes.length) return null;
+    // Syncword 0xFFF, layer bits always 0.
+    if (bytes[offset] != 0xFF || (bytes[offset + 1] & 0xF6) != 0xF0) {
+      return null;
+    }
+    final protectionAbsent = bytes[offset + 1] & 0x01;
+    final headerSize = protectionAbsent == 1 ? 7 : 9;
+    final frameLength = ((bytes[offset + 3] & 0x03) << 11) |
+        (bytes[offset + 4] << 3) |
+        (bytes[offset + 5] >> 5);
+    if (frameLength <= headerSize || offset + frameLength > bytes.length) {
+      return null;
+    }
+    frames.add((
+      offset: offset,
+      headerSize: headerSize,
+      frameLength: frameLength,
+    ));
+    offset += frameLength;
+  }
+  return frames.isEmpty ? null : frames;
+}
+
+/// Timestamp origins for muxing two separately-downloaded renditions.
+/// When both first timestamps exist and agree within 2 s they share one
+/// clock, so a common origin preserves A/V sync. A bigger disagreement
+/// means the renditions carry different clock offsets (e.g. video TS
+/// starting at 10.03 s, raw-ADTS audio at 0, or a TS audio clock an hour
+/// ahead): a common origin then parks one track far from 0 and the
+/// player renders silence for the whole movie, so each track is aligned
+/// to its own first timestamp instead — HLS renditions of one
+/// presentation start at the same presentation time. Mirrored in
+/// MainActivity.kt (muxMp4).
+({int videoOriginUs, int audioOriginUs, bool alignedPerTrack})
+    muxTimestampOrigins({
+  required int firstVideoUs,
+  required int firstAudioUs,
+}) {
+  if (firstVideoUs >= 0 &&
+      firstAudioUs >= 0 &&
+      (firstVideoUs - firstAudioUs).abs() <= 2000000) {
+    final origin = firstVideoUs < firstAudioUs ? firstVideoUs : firstAudioUs;
+    return (
+      videoOriginUs: origin,
+      audioOriginUs: origin,
+      alignedPerTrack: false,
+    );
+  }
+  return (
+    videoOriginUs: firstVideoUs > 0 ? firstVideoUs : 0,
+    audioOriginUs: firstAudioUs > 0 ? firstAudioUs : 0,
+    alignedPerTrack: true,
+  );
+}
+
 /// Result of the platform muxMp4 call. Muxing is only a success when the
-/// output actually contains audio samples and an audio track — a mux that
-/// silently drops audio must never be reported as a completed download.
+/// output provably carries audible-position audio: an audio track, audio
+/// samples, an audio span covering at least half the video span (for
+/// videos over 10 s) and a first audio timestamp within 2 s of the first
+/// video timestamp. Counting samples alone let v1.4.6 complete a silent
+/// movie (track + samples present, sound absent), so a mux without the
+/// span/offset proof is unverified and must never complete a download.
 class MuxResult {
   final bool success;
   final int videoSamples;
   final int audioSamples;
   final bool hasAudioTrack;
+  final int videoDurationUs;
+  final int audioDurationUs;
+  final int firstVideoUs;
+  final int firstAudioUs;
+  final int audioSampleRate;
+  final int audioChannels;
+  final int adtsStripped;
   final String? error;
   const MuxResult({
     required this.success,
     this.videoSamples = 0,
     this.audioSamples = 0,
     this.hasAudioTrack = false,
+    this.videoDurationUs = 0,
+    this.audioDurationUs = 0,
+    this.firstVideoUs = -1,
+    this.firstAudioUs = -1,
+    this.audioSampleRate = 0,
+    this.audioChannels = 0,
+    this.adtsStripped = 0,
     this.error,
   });
-  bool get hasAudio => success && audioSamples > 0 && hasAudioTrack;
+  bool get hasAudio {
+    if (!success || audioSamples <= 0 || !hasAudioTrack) return false;
+    if (firstVideoUs < 0 || firstAudioUs < 0) return false;
+    if ((firstAudioUs - firstVideoUs).abs() > 2000000) return false;
+    if (videoDurationUs > 10000000 &&
+        audioDurationUs * 2 < videoDurationUs) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Screenshot-friendly audio proof for the diagnostic line, e.g.
+  /// "audio 337500 samples/7200s 48000Hz".
+  String get audioDiag {
+    final seconds = (audioDurationUs / 1000000).round();
+    final rate = audioSampleRate > 0 ? ' ${audioSampleRate}Hz' : '';
+    return 'audio $audioSamples samples/${seconds}s$rate';
+  }
 }
 
 MuxResult parseMuxResult(Object? raw) {
   if (raw is Map) {
+    int field(String key, [int fallback = 0]) =>
+        (raw[key] as num?)?.toInt() ?? fallback;
     return MuxResult(
       success: raw['success'] == true,
-      videoSamples: (raw['videoSamples'] as num?)?.toInt() ?? 0,
-      audioSamples: (raw['audioSamples'] as num?)?.toInt() ?? 0,
+      videoSamples: field('videoSamples'),
+      audioSamples: field('audioSamples'),
       hasAudioTrack: raw['hasAudioTrack'] == true,
+      videoDurationUs: field('videoDurationUs'),
+      audioDurationUs: field('audioDurationUs'),
+      firstVideoUs: field('firstVideoUs', -1),
+      firstAudioUs: field('firstAudioUs', -1),
+      audioSampleRate: field('audioSampleRate'),
+      audioChannels: field('audioChannels'),
+      adtsStripped: field('adtsStripped'),
       error: raw['error']?.toString(),
     );
   }
@@ -1738,7 +1878,11 @@ class DownloadManager extends ChangeNotifier {
     item.phase = null;
     item.error = null;
     item.diagStage = 'done';
-    item.diagDetail = null;
+    // Keep the verified-audio proof ("audio N samples/Ts RHz") on the
+    // diagnostic line; clear any stale error detail.
+    if (!(item.diagDetail?.startsWith('audio ') ?? false)) {
+      item.diagDetail = null;
+    }
     item.status = DlStatus.completed;
     item.speedBps = 0;
     onItemCompleted?.call(item);
@@ -1800,6 +1944,9 @@ class DownloadManager extends ChangeNotifier {
           if (await part.exists()) await part.delete();
           if (await audioPart.exists()) await audioPart.delete();
           item.error = null;
+          // Audio proof stays on the diagnostic line after Completed, so
+          // a screenshot shows samples/span/rate, not just "done".
+          item.diagDetail = result.audioDiag;
           persist();
           notifyListeners();
           return;
@@ -1810,7 +1957,15 @@ class DownloadManager extends ChangeNotifier {
             videoSamples: result.videoSamples,
             audioSamples: result.audioSamples,
             hasAudioTrack: result.hasAudioTrack,
-            error: result.error ?? 'Muxed file has no audio track',
+            videoDurationUs: result.videoDurationUs,
+            audioDurationUs: result.audioDurationUs,
+            firstVideoUs: result.firstVideoUs,
+            firstAudioUs: result.firstAudioUs,
+            error: result.error ??
+                'Audio unverified: ${result.audioDiag}, '
+                    'video ${(result.videoDurationUs / 1000000).round()}s, '
+                    'first audio ${result.firstAudioUs}us vs video '
+                    '${result.firstVideoUs}us',
           );
         }
       }
