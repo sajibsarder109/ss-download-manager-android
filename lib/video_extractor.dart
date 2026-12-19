@@ -70,12 +70,18 @@ class VideoInfo {
   /// can re-fetch fresh media URLs when a googlevideo URL starts returning
   /// HTTP 403 after its per-URL byte budget is exhausted.
   final String pageUrl;
+
+  /// Which extractor/client produced these formats (VISIONOS, IOS,
+  /// ANDROID_VR, ANDROID, NewPipe, Facebook, Web). Shown on the download
+  /// tile's diagnostic line so a failure screenshot names its source.
+  final String extractor;
   const VideoInfo({
     required this.title,
     required this.source,
     required this.formats,
     this.pageUrl = '',
     this.durationSeconds = 0,
+    this.extractor = '',
   });
 }
 
@@ -132,6 +138,28 @@ class VideoExtractException implements Exception {
   @override
   String toString() => message;
 }
+
+/// True when an extractor/playability error is YouTube's sign-in / bot
+/// wall. Pure/testable; used to tell the user to (re-)log in instead of
+/// showing a generic failure.
+bool isLoginWallText(String? text) {
+  if (text == null) return false;
+  final t = text.toLowerCase();
+  return t.contains('login_required') ||
+      t.contains('sign in to confirm') ||
+      t.contains('not a bot') ||
+      t.contains('login required');
+}
+
+/// Bilingual action for a login wall. When cookies exist but YouTube
+/// still walls the request, the saved session has expired/been rejected
+/// and the user must log in again in the Browser tab.
+String loginWallHint({required bool loggedIn}) => loggedIn
+    ? ' Saved YouTube login did not clear it (session may be stale); '
+        'login is optional. / সংরক্ষিত YouTube login-এও খোলেনি (session '
+        'পুরোনো হতে পারে); login ঐচ্ছিক।'
+    : ' Login is optional and may help, but is not required. / '
+        'Login ঐচ্ছিক, সাহায্য করতে পারে, কিন্তু বাধ্যতামূলক নয়।';
 
 /// Platform channel shared with the download engine / browser tab.
 const ssdmSystemChannel = MethodChannel('ssdm/system');
@@ -215,7 +243,9 @@ String? sapisidHashHeader(String? cookies, {int? timestampSeconds}) {
 
 /// Fetch + cache visitorData once (bot-wall requests fare better with a
 /// stable visitor identity). Best-effort: failures leave it null.
-Future<void> ensureVisitorData() async {
+Future<void> ensureVisitorData({
+  Duration timeout = const Duration(seconds: 10),
+}) async {
   if (VideoSession.visitorData != null) return;
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
@@ -224,15 +254,12 @@ Future<void> ensureVisitorData() async {
   try {
     final req = await client
         .getUrl(Uri.parse('https://www.youtube.com/'))
-        .timeout(const Duration(seconds: 10));
-    final cookies = VideoSession.youtubeCookies;
-    if (cookies != null) req.headers.set('Cookie', cookies);
+        .timeout(timeout);
+    // Unauthenticated on purpose: the default flow must work without
+    // login, and a stale session must not poison visitor identity.
     req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
-    final resp = await req.close().timeout(const Duration(seconds: 10));
-    final body = await resp
-        .transform(utf8.decoder)
-        .join()
-        .timeout(const Duration(seconds: 10));
+    final resp = await req.close().timeout(timeout);
+    final body = await resp.transform(utf8.decoder).join().timeout(timeout);
     if (resp.statusCode == 200) {
       VideoSession.setVisitorData(parseVisitorData(body));
     }
@@ -333,6 +360,7 @@ String chunkUrlFor(String url, int start, int end) {
 VideoInfo parseYouTubePlayerResponse(
   Map<String, dynamic> json, {
   String pageUrl = '',
+  String extractor = '',
 }) {
   final details = json['videoDetails'] as Map<String, dynamic>?;
   final title = (details?['title'] as String?)?.trim();
@@ -506,6 +534,7 @@ VideoInfo parseYouTubePlayerResponse(
     formats: formats,
     pageUrl: pageUrl,
     durationSeconds: durationSeconds,
+    extractor: extractor,
   );
 }
 
@@ -546,6 +575,7 @@ VideoInfo? parseHlsMaster(
   required String pageUrl,
   String baseUrl = '',
   int durationSeconds = 0,
+  String extractor = '',
 }) {
   final lines = master.split('\n').map((l) => l.trim()).toList();
   // Audio renditions: GROUP-ID -> (playlist URI, quality score). EXT-X-MEDIA
@@ -634,6 +664,7 @@ VideoInfo? parseHlsMaster(
     formats: formats,
     pageUrl: pageUrl,
     durationSeconds: durationSeconds,
+    extractor: extractor,
   );
 }
 
@@ -732,139 +763,208 @@ const _youTubeClients = <Map<String, Object>>[
   },
 ];
 
-Future<VideoInfo> fetchYouTube(String url) async {
+/// Fetch formats for [url]. With [budget] set (download-time URL refresh)
+/// the whole extraction — visitorData, every InnerTube client attempt and
+/// NewPipe — is time-boxed to that budget, so a refresh can never outlive
+/// the download engine's 30 s zero-byte watchdog and hide its real error
+/// behind a generic "no data" failure (v1.4.4). Without a budget (quality
+/// picker) behaviour is unchanged, including NewPipe's 90 s allowance.
+Future<VideoInfo> fetchYouTube(String url, {Duration? budget}) async {
   final id = extractYouTubeId(url);
   if (id == null) {
     throw VideoExtractException('Not a valid YouTube video link.');
   }
-  await ensureVisitorData();
+  final deadline = budget == null ? null : DateTime.now().add(budget);
+  Duration? remaining() => deadline?.difference(DateTime.now());
+  bool budgetSpent() {
+    final r = remaining();
+    return r != null && r <= const Duration(seconds: 2);
+  }
+
+  Duration attemptTimeout() {
+    final r = remaining();
+    if (r == null) return const Duration(seconds: 20);
+    // Budget mode: no single request may eat the whole refresh budget;
+    // every client (and NewPipe) must get a chance within it.
+    const cap = Duration(seconds: 6);
+    return r < cap ? r : cap;
+  }
+
+  await ensureVisitorData(
+    timeout: budget == null
+        ? const Duration(seconds: 10)
+        : const Duration(seconds: 5),
+  );
   Object? lastError;
   // Adaptive (direct-URL) result kept as fallback while other clients are
   // still tried for an HLS manifest, which downloads without the ~32 MB
   // googlevideo 403 cutoff. HLS AVC variants top out at 1080p, so higher
   // qualities (1440p/2160p) only exist as adaptive and may stop partway.
   VideoInfo? adaptiveFallback;
-  for (final spec in _youTubeClients) {
-    final clientContext = spec['client']! as Map<String, Object>;
-    final isIos = clientContext['clientName'] == 'IOS';
-    // IOS is the HLS source and can transiently fail (LOGIN_REQUIRED,
-    // missing manifest, master fetch error), so retry it up to 3 attempts
-    // with 1 s / 2 s backoff before falling to the other clients.
-    final attempts = isIos ? 3 : 1;
-    for (var attempt = 1; attempt <= attempts; attempt++) {
-      if (attempt > 1) {
-        await Future<void>.delayed(Duration(seconds: attempt - 1));
-      }
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 20)
-        ..userAgent = spec['userAgent']! as String;
-      try {
-        final req = await client
-            .postUrl(
-              Uri.parse(
-                'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-              ),
-            )
-            .timeout(const Duration(seconds: 20));
-        req.headers.contentType = ContentType.json;
-        req.headers.set('X-YouTube-Client-Name', spec['name']! as String);
-        req.headers.set(
-          'X-YouTube-Client-Version',
-          clientContext['clientVersion']! as String,
-        );
-        // Act as the signed-in user when a browser session was captured:
-        // bot-walled videos (LOGIN_REQUIRED / no HLS) often open up then.
-        final cookies = VideoSession.youtubeCookies;
-        if (cookies != null) {
-          req.headers.set('Cookie', cookies);
-          final auth = sapisidHashHeader(cookies);
-          if (auth != null) {
-            req.headers.set('Authorization', auth);
-            req.headers.set('X-Origin', 'https://www.youtube.com');
-          }
+  // Unauthenticated FIRST, always: extraction must work without login,
+  // and stale saved cookies can themselves trigger LOGIN_REQUIRED/403.
+  // Only when no HLS was found unauthenticated do saved cookies get one
+  // optional enhancement pass; its failure never replaces the
+  // unauthenticated adaptive fallback.
+  for (final useCookies in <bool>[
+    false,
+    if (VideoSession.isLoggedIn) true,
+  ]) {
+    for (final spec in _youTubeClients) {
+      final clientContext = spec['client']! as Map<String, Object>;
+      final isIos = clientContext['clientName'] == 'IOS';
+      // IOS is the HLS source and can transiently fail (LOGIN_REQUIRED,
+      // missing manifest, master fetch error), so retry it up to 3 attempts
+      // with 1 s / 2 s backoff before falling to the other clients.
+      final attempts = isIos ? 3 : 1;
+      for (var attempt = 1; attempt <= attempts; attempt++) {
+        if (budgetSpent()) break;
+        if (attempt > 1) {
+          await Future<void>.delayed(Duration(seconds: attempt - 1));
         }
-        final clientWithVisitor = <String, Object>{
-          ...clientContext,
-          if (VideoSession.visitorData != null)
-            'visitorData': VideoSession.visitorData!,
-        };
-        req.write(
-          jsonEncode({
-            'videoId': id,
-            'context': {'client': clientWithVisitor},
-            'playbackContext': {
-              'contentPlaybackContext': {'html5Preference': 'HTML5_PREF_WANTS'},
-            },
-            'racyCheckOk': true,
-            'contentCheckOk': true,
-          }),
-        );
-        final resp = await req.close().timeout(const Duration(seconds: 20));
-        final body = await resp
-            .transform(utf8.decoder)
-            .join()
-            .timeout(const Duration(seconds: 20));
-        if (resp.statusCode != 200) {
-          lastError = 'HTTP ${resp.statusCode}';
-          continue; // retry IOS, or try the next client
-        }
-        final json = jsonDecode(body) as Map<String, dynamic>;
-        // Prefer HLS: its segments download without the googlevideo
-        // direct-URL HTTP 403 byte budget (~32 MB). Check every client's
-        // response for a manifest, not just IOS.
-        final streaming = json['streamingData'] as Map<String, dynamic>?;
-        final hlsUrl = streaming?['hlsManifestUrl'] as String?;
-        if (hlsUrl != null && hlsUrl.isNotEmpty) {
-          try {
-            final master = await _fetchHlsMaster(
-              hlsUrl,
-              spec['userAgent']! as String,
-            );
-            final details = json['videoDetails'] as Map<String, dynamic>?;
-            final info = parseHlsMaster(
-              master,
-              title: (details?['title'] as String?)?.trim() ?? '',
-              pageUrl: url,
-              baseUrl: hlsUrl,
-              durationSeconds:
-                  int.tryParse('${details?['lengthSeconds'] ?? ''}') ?? 0,
-            );
-            if (info != null) return info;
-          } catch (_) {
-            // Master fetch/parse failed; IOS gets another attempt above,
-            // other clients fall through to adaptive formats below.
-          }
-        }
-        // No usable HLS from this response. Keep adaptive formats as
-        // fallback, but keep trying (IOS retries, then other clients)
-        // for an HLS manifest before giving up on it.
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 20)
+          ..userAgent = spec['userAgent']! as String;
         try {
-          adaptiveFallback ??= parseYouTubePlayerResponse(json, pageUrl: url);
+          final req = await client
+              .postUrl(
+                Uri.parse(
+                  'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+                ),
+              )
+              .timeout(attemptTimeout());
+          req.headers.contentType = ContentType.json;
+          req.headers.set('X-YouTube-Client-Name', spec['name']! as String);
+          req.headers.set(
+            'X-YouTube-Client-Version',
+            clientContext['clientVersion']! as String,
+          );
+          // Cookies only on the optional second pass (see above).
+          final cookies = useCookies ? VideoSession.youtubeCookies : null;
+          if (cookies != null) {
+            req.headers.set('Cookie', cookies);
+            final auth = sapisidHashHeader(cookies);
+            if (auth != null) {
+              req.headers.set('Authorization', auth);
+              req.headers.set('X-Origin', 'https://www.youtube.com');
+            }
+          }
+          final clientWithVisitor = <String, Object>{
+            ...clientContext,
+            if (VideoSession.visitorData != null)
+              'visitorData': VideoSession.visitorData!,
+          };
+          req.write(
+            jsonEncode({
+              'videoId': id,
+              'context': {'client': clientWithVisitor},
+              'playbackContext': {
+                'contentPlaybackContext': {
+                  'html5Preference': 'HTML5_PREF_WANTS'
+                },
+              },
+              'racyCheckOk': true,
+              'contentCheckOk': true,
+            }),
+          );
+          final resp = await req.close().timeout(attemptTimeout());
+          final body = await resp
+              .transform(utf8.decoder)
+              .join()
+              .timeout(attemptTimeout());
+          if (resp.statusCode != 200) {
+            lastError = 'HTTP ${resp.statusCode}';
+            continue; // retry IOS, or try the next client
+          }
+          final json = jsonDecode(body) as Map<String, dynamic>;
+          // Prefer HLS: its segments download without the googlevideo
+          // direct-URL HTTP 403 byte budget (~32 MB). Check every client's
+          // response for a manifest, not just IOS.
+          final streaming = json['streamingData'] as Map<String, dynamic>?;
+          final hlsUrl = streaming?['hlsManifestUrl'] as String?;
+          if (hlsUrl != null && hlsUrl.isNotEmpty) {
+            try {
+              final master = await _fetchHlsMaster(
+                hlsUrl,
+                spec['userAgent']! as String,
+                timeout: attemptTimeout(),
+                useCookies: useCookies,
+              );
+              final details = json['videoDetails'] as Map<String, dynamic>?;
+              final info = parseHlsMaster(
+                master,
+                title: (details?['title'] as String?)?.trim() ?? '',
+                pageUrl: url,
+                baseUrl: hlsUrl,
+                durationSeconds:
+                    int.tryParse('${details?['lengthSeconds'] ?? ''}') ?? 0,
+                extractor: clientContext['clientName']! as String,
+              );
+              if (info != null) return info;
+            } catch (_) {
+              // Master fetch/parse failed; IOS gets another attempt above,
+              // other clients fall through to adaptive formats below.
+            }
+          }
+          // No usable HLS from this response. Keep adaptive formats as
+          // fallback, but keep trying (IOS retries, then other clients)
+          // for an HLS manifest before giving up on it.
+          try {
+            adaptiveFallback ??= parseYouTubePlayerResponse(
+              json,
+              pageUrl: url,
+              extractor: clientContext['clientName']! as String,
+            );
+          } on VideoExtractException catch (e) {
+            lastError = e;
+          }
         } on VideoExtractException catch (e) {
+          // One client may be login-walled while another works (e.g. IOS
+          // LOGIN_REQUIRED, ANDROID fine), so retry/try the next client and
+          // only surface the error when every client has failed.
           lastError = e;
+        } catch (e) {
+          lastError = e;
+        } finally {
+          client.close(force: true);
         }
-      } on VideoExtractException catch (e) {
-        // One client may be login-walled while another works (e.g. IOS
-        // LOGIN_REQUIRED, ANDROID fine), so retry/try the next client and
-        // only surface the error when every client has failed.
-        lastError = e;
-      } catch (e) {
-        lastError = e;
-      } finally {
-        client.close(force: true);
       }
     }
+    // No HLS from any InnerTube client. Try NewPipeExtractor (native,
+    // maintained extraction incl. cipher solving) before settling for the
+    // adaptive direct URLs that 403 after ~8-32 MB.
   }
-  // No HLS from any InnerTube client. Try NewPipeExtractor (native,
-  // maintained extraction incl. cipher solving) before settling for the
-  // adaptive direct URLs that 403 after ~8-32 MB.
-  final newPipe = await _fetchViaNewPipe(url);
+  final newPipeRemaining = remaining();
+  var newPipe = (newPipeRemaining != null &&
+          newPipeRemaining <= const Duration(seconds: 3))
+      ? null
+      : await _fetchViaNewPipe(
+          url,
+          timeout: newPipeRemaining ?? const Duration(seconds: 90),
+          useCookies: false,
+        );
+  if (newPipe == null && VideoSession.isLoggedIn && !budgetSpent()) {
+    final r = remaining();
+    newPipe = await _fetchViaNewPipe(
+      url,
+      timeout: r ?? const Duration(seconds: 90),
+      useCookies: true,
+    );
+  }
   if (newPipe != null) return newPipe;
   if (adaptiveFallback != null) return adaptiveFallback;
-  final loginHint = VideoSession.isLoggedIn
-      ? ''
-      : ' Log in to YouTube in the Browser tab, then try again. / '
-          'Browser ট্যাবে YouTube-এ লগইন করে আবার চেষ্টা করুন।';
+  if (budgetSpent()) {
+    throw VideoExtractException(
+      'YouTube refresh timed out'
+      '${lastError == null ? '' : ' (last: $lastError)'}.'
+      '${isLoginWallText('$lastError') ? loginWallHint(loggedIn: VideoSession.isLoggedIn) : ''}',
+    );
+  }
+  final loginHint = isLoginWallText('$lastError')
+      ? loginWallHint(loggedIn: VideoSession.isLoggedIn)
+      : VideoSession.isLoggedIn
+          ? ''
+          : loginWallHint(loggedIn: false);
   if (lastError is VideoExtractException) {
     throw VideoExtractException('${lastError.message}$loginHint');
   }
@@ -877,13 +977,17 @@ Future<VideoInfo> fetchYouTube(String url) async {
 /// NewPipeExtractor fallback via the Android platform channel. Returns
 /// null when the channel is unavailable (tests/desktop) or extraction
 /// fails, so callers can fall back to InnerTube adaptive formats.
-Future<VideoInfo?> _fetchViaNewPipe(String url) async {
+Future<VideoInfo?> _fetchViaNewPipe(
+  String url, {
+  Duration timeout = const Duration(seconds: 90),
+  bool useCookies = false,
+}) async {
   try {
     final result = await ssdmSystemChannel
         .invokeMapMethod<String, dynamic>('extractYouTube', {
       'url': url,
-      'cookies': VideoSession.youtubeCookies,
-    }).timeout(const Duration(seconds: 90));
+      'cookies': useCookies ? VideoSession.youtubeCookies : null,
+    }).timeout(timeout);
     if (result == null) return null;
     // Prefer its HLS manifest when present (segment downloads, no 403
     // byte budget); otherwise map the adaptive streams.
@@ -894,6 +998,8 @@ Future<VideoInfo?> _fetchViaNewPipe(String url) async {
           hlsUrl,
           'com.google.visionos.youtube/1.02 (RealityDevice14,1; U; CPU '
           'visionOS 2_0 like Mac OS X;)',
+          timeout: timeout,
+          useCookies: useCookies,
         );
         final info = parseHlsMaster(
           master,
@@ -901,6 +1007,7 @@ Future<VideoInfo?> _fetchViaNewPipe(String url) async {
           pageUrl: url,
           baseUrl: hlsUrl,
           durationSeconds: (result['duration'] as num?)?.toInt() ?? 0,
+          extractor: 'NewPipe',
         );
         if (info != null) return info;
       } catch (_) {
@@ -992,22 +1099,26 @@ VideoInfo? parseNewPipeResult(
     formats: formats,
     pageUrl: pageUrl,
     durationSeconds: (result['duration'] as num?)?.toInt() ?? 0,
+    extractor: 'NewPipe',
   );
 }
 
 /// Fetch an HLS master playlist with the user agent of the client the
 /// manifest was issued for (VISIONOS/IOS/...).
-Future<String> _fetchHlsMaster(String url, String userAgent) async {
+Future<String> _fetchHlsMaster(
+  String url,
+  String userAgent, {
+  Duration timeout = const Duration(seconds: 20),
+  bool useCookies = false,
+}) async {
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 20)
     ..userAgent = userAgent;
   try {
-    final req = await client
-        .getUrl(Uri.parse(url))
-        .timeout(const Duration(seconds: 20));
-    final cookies = VideoSession.youtubeCookies;
+    final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
+    final cookies = useCookies ? VideoSession.youtubeCookies : null;
     if (cookies != null) req.headers.set('Cookie', cookies);
-    final resp = await req.close().timeout(const Duration(seconds: 20));
+    final resp = await req.close().timeout(timeout);
     if (resp.statusCode != 200) {
       await resp
           .drain<void>()
@@ -1017,10 +1128,7 @@ Future<String> _fetchHlsMaster(String url, String userAgent) async {
         'HLS manifest request failed (HTTP ${resp.statusCode}).',
       );
     }
-    return await resp
-        .transform(utf8.decoder)
-        .join()
-        .timeout(const Duration(seconds: 20));
+    return await resp.transform(utf8.decoder).join().timeout(timeout);
   } finally {
     client.close(force: true);
   }
@@ -1185,6 +1293,7 @@ Future<VideoInfo> fetchFacebook(String url) async {
           source: 'Facebook',
           formats: formats,
           pageUrl: url,
+          extractor: 'Facebook',
         );
       }
     } catch (_) {
@@ -1212,6 +1321,7 @@ Future<VideoInfo> fetchGenericPage(String url) async {
     source: 'Web',
     formats: formats,
     pageUrl: url,
+    extractor: 'Web',
   );
 }
 

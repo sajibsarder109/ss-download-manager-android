@@ -208,6 +208,84 @@ String noBytesTimeoutMessage() =>
     'No data received for 30 seconds — tap resume to retry. / '
     '৩০ সেকেন্ডে কোনো ডেটা আসেনি — আবার চেষ্টা করতে resume চাপুন।';
 
+/// Stream type shown on the tile diagnostic line. HLS = playlist/segments,
+/// adaptive = direct googlevideo/fbcdn URL with paired audio (or a
+/// video-page source), plain = ordinary direct file.
+String streamTypeLabel({
+  required bool isHls,
+  required bool hasAudio,
+  required String url,
+}) {
+  if (isHls) return 'HLS';
+  if (hasAudio || needsSequentialChunks(url)) return 'adaptive';
+  return 'plain';
+}
+
+/// Strip URLs (signed media URLs must never reach the UI/logs) and cap
+/// length for the one-line diagnostic.
+String sanitizeDiagDetail(String text) {
+  var out = text
+      .replaceAll(RegExp(r'https?://\S+'), '<url>')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  if (out.length > 90) out = '${out.substring(0, 90)}…';
+  return out;
+}
+
+/// Short, screenshot-friendly description of a failure: HTTP status,
+/// timeout, network error, or the extractor's own message.
+String diagDetailForError(Object e) {
+  if (e is HttpException) return sanitizeDiagDetail(e.message);
+  if (e is TimeoutException) return 'timeout';
+  if (e is SocketException) return 'network error';
+  if (e is VideoExtractException) return sanitizeDiagDetail(e.message);
+  return sanitizeDiagDetail('${e.runtimeType}: $e');
+}
+
+/// One-line diagnostic persisted on the item and shown under the status,
+/// e.g. "HLS • playlist-video • HTTP 403 • retry 2 • refresh 1 • src IOS".
+/// A screenshot then names the exact stage and cause (v1.4.5).
+String formatDiagnostic({
+  required String streamType,
+  required String stage,
+  String? detail,
+  int retries = 0,
+  int refreshes = 0,
+  String? source,
+}) {
+  final parts = <String>[streamType, stage];
+  if (detail != null && detail.isNotEmpty) parts.add(detail);
+  if (retries > 0) parts.add('retry $retries');
+  if (refreshes > 0) parts.add('refresh $refreshes');
+  if (source != null && source.isNotEmpty) parts.add('src $source');
+  return parts.join(' • ');
+}
+
+/// Error shown when the zero-byte watchdog fires. The real last failure
+/// (HTTP 403, LOGIN_REQUIRED, refresh timeout…) wins over the generic
+/// no-data text; login is only ever mentioned as optional — downloads
+/// must work without login, so a bot wall is reported as exactly that.
+String stallErrorMessage({String? detail, required bool loggedIn}) {
+  if (detail == null || detail.isEmpty) return noBytesTimeoutMessage();
+  if (isLoginWallText(detail)) {
+    return 'YouTube bot wall without login ($detail) — tap resume to '
+        'retry.${loginWallHint(loggedIn: loggedIn)} / login ছাড়া '
+        'YouTube আটকেছে ($detail) — আবার চেষ্টা করতে resume চাপুন।';
+  }
+  return 'Download stopped: $detail — tap resume to retry. / '
+      'Download থেমেছে: $detail — আবার চেষ্টা করতে resume চাপুন।';
+}
+
+/// A stored media/playlist URL is stale when its fetch time is unknown
+/// (items created by older versions) or older than [maxAge]; stale URLs
+/// are refreshed BEFORE the first playlist/segment fetch on resume.
+bool urlIsStale({
+  required int fetchedAtMs,
+  required int nowMs,
+  Duration maxAge = const Duration(hours: 1),
+}) =>
+    fetchedAtMs <= 0 || nowMs - fetchedAtMs > maxAge.inMilliseconds;
+
 /// Total to show/use before the probe or playlist refines it: the exact
 /// total when known, else the estimate, else -1 (unknown). Restart/resume
 /// used to reset totalBytes to -1 and lose the estimate, so the tile
@@ -388,9 +466,9 @@ const Map<String, Map<String, String>> kStrings = {
     'completedSnack': 'Download completed',
     'wifiBlocked': 'Waiting for Wi-Fi (Wi-Fi only is on)',
     'freeNote': 'Completely free. No serial, no trial, no popups.',
-    'ytLogin': 'YouTube login',
+    'ytLogin': 'YouTube login (optional)',
     'ytLoggedIn': 'Logged in — downloads use your YouTube session',
-    'ytNotLoggedIn': 'Not logged in — some videos need login to download',
+    'ytNotLoggedIn': 'Not logged in (optional — downloads work without login)',
     'ytLoginButton': 'Log in via Browser',
     'ytClearLogin': 'Clear YouTube login',
     'merging': 'Merging audio…',
@@ -471,9 +549,9 @@ const Map<String, Map<String, String>> kStrings = {
     'completedSnack': 'ডাউনলোড সম্পূর্ণ',
     'wifiBlocked': 'Wi-Fi-এর অপেক্ষায় (শুধু Wi-Fi চালু আছে)',
     'freeNote': 'সম্পূর্ণ ফ্রি। সিরিয়াল নেই, ট্রায়াল নেই, পপআপ নেই।',
-    'ytLogin': 'YouTube লগইন',
+    'ytLogin': 'YouTube লগইন (ঐচ্ছিক)',
     'ytLoggedIn': 'লগইন করা আছে — আপনার YouTube session ব্যবহার হবে',
-    'ytNotLoggedIn': 'লগইন নেই — কিছু ভিডিওতে লগইন লাগে',
+    'ytNotLoggedIn': 'লগইন নেই (ঐচ্ছিক — লগইন ছাড়াই download হয়)',
     'ytLoginButton': 'Browser দিয়ে লগইন করুন',
     'ytClearLogin': 'YouTube লগইন মুছুন',
     'merging': 'অডিও জোড়া দেওয়া হচ্ছে…',
@@ -520,6 +598,14 @@ class DownloadItem {
   int hlsAudioSegDone; // HLS paired-audio segments already on disk
   int finalBytes; // actual final file size once completed, 0 before
   String? phase; // finalize phase, e.g. 'merging' while muxing audio
+  // Persisted diagnostic line parts (v1.4.5): exact stage + last failure,
+  // shown small under the status so a screenshot is decisive.
+  String? diagStage;
+  String? diagDetail;
+  int diagRetries = 0;
+  int diagRefreshes = 0;
+  String? extractorSource; // VISIONOS/IOS/NewPipe/... that issued the URL
+  int urlFetchedAt = 0; // ms epoch the media URL was fetched; 0 = unknown
   List<Segment> segments;
   DlStatus status;
   String? error;
@@ -535,6 +621,12 @@ class DownloadItem {
   // hard timeout) and whether that timeout already fired.
   int bytesReceivedThisRun = 0;
   bool stallTimeoutRequested = false;
+  // Media requests go out WITHOUT cookies by default (login must not be
+  // required, and stale saved cookies can themselves cause 403s). On a
+  // 403 the mode toggles once — with cookies if they exist, or back to
+  // without — before any URL refresh is attempted.
+  bool useCookiesForMedia = false;
+  bool cookieModeToggled = false;
   int _lastBytes = 0;
   int _lastMs = 0;
 
@@ -563,6 +655,12 @@ class DownloadItem {
     this.hlsAudioSegDone = 0,
     this.finalBytes = 0,
     this.phase,
+    this.diagStage,
+    this.diagDetail,
+    this.diagRetries = 0,
+    this.diagRefreshes = 0,
+    this.extractorSource,
+    this.urlFetchedAt = 0,
   }) : segments = segments ?? [];
 
   int get downloadedBytes => finalBytes > 0
@@ -577,6 +675,22 @@ class DownloadItem {
       ? (downloadedBytes / displayTotalBytes).clamp(0, 1)
       : 0;
   String get category => categoryForFile(fileName);
+
+  /// Diagnostic line for the tile, or null before the first run.
+  String? get diagnosticLine => diagStage == null
+      ? null
+      : formatDiagnostic(
+          streamType: streamTypeLabel(
+            isHls: isHls,
+            hasAudio: audioUrl != null,
+            url: url,
+          ),
+          stage: diagStage!,
+          detail: diagDetail,
+          retries: diagRetries,
+          refreshes: diagRefreshes,
+          source: extractorSource,
+        );
 
   void tickSpeed() {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -614,6 +728,12 @@ class DownloadItem {
         'hlsAudioSegDone': hlsAudioSegDone,
         'finalBytes': finalBytes,
         'phase': phase,
+        'diagStage': diagStage,
+        'diagDetail': diagDetail,
+        'diagRetries': diagRetries,
+        'diagRefreshes': diagRefreshes,
+        'extractorSource': extractorSource,
+        'urlFetchedAt': urlFetchedAt,
       };
 
   factory DownloadItem.fromJson(Map<String, dynamic> j) {
@@ -651,6 +771,12 @@ class DownloadItem {
       hlsAudioSegDone: (j['hlsAudioSegDone'] as num?)?.toInt() ?? 0,
       finalBytes: (j['finalBytes'] as num?)?.toInt() ?? 0,
       phase: j['phase'] as String?,
+      diagStage: j['diagStage'] as String?,
+      diagDetail: j['diagDetail'] as String?,
+      diagRetries: (j['diagRetries'] as num?)?.toInt() ?? 0,
+      diagRefreshes: (j['diagRefreshes'] as num?)?.toInt() ?? 0,
+      extractorSource: j['extractorSource'] as String?,
+      urlFetchedAt: (j['urlFetchedAt'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -862,7 +988,10 @@ class DownloadManager extends ChangeNotifier {
         return;
       }
       item.stallTimeoutRequested = true;
-      item.error = noBytesTimeoutMessage();
+      item.error = stallErrorMessage(
+        detail: item.diagDetail,
+        loggedIn: VideoSession.isLoggedIn,
+      );
       try {
         item.activeClient?.close(force: true);
       } catch (_) {}
@@ -875,14 +1004,45 @@ class DownloadManager extends ChangeNotifier {
     _zeroByteTimers.remove(item.id)?.cancel();
   }
 
+  /// A stage made progress (playlist/probe fetched, URL refreshed) but no
+  /// media bytes yet: give the next stage its own zero-byte window
+  /// instead of letting the connecting-stage time eat it. Bounded by the
+  /// retry/refresh caps at each stage.
+  void _rearmWatchdogIfNoBytes(DownloadItem item) {
+    if (item.status == DlStatus.downloading &&
+        !item.pauseRequested &&
+        item.bytesReceivedThisRun == 0 &&
+        !item.stallTimeoutRequested) {
+      _armZeroByteWatchdog(item);
+    }
+  }
+
+  /// Update the persisted diagnostic line at a stage transition/failure.
+  void _diag(
+    DownloadItem item,
+    String stage, {
+    String? detail,
+    int? retries,
+    int? refreshes,
+  }) {
+    item.diagStage = stage;
+    if (detail != null) item.diagDetail = detail.isEmpty ? null : detail;
+    if (retries != null) item.diagRetries = retries;
+    if (refreshes != null) item.diagRefreshes = refreshes;
+    persist();
+    notifyListeners();
+  }
+
   /// Record received bytes: ends the Connecting phase on first data.
   void _noteBytesReceived(DownloadItem item, int bytes) {
     if (bytes <= 0) return;
+    final firstBytes = item.bytesReceivedThisRun == 0;
     item.bytesReceivedThisRun += bytes;
     if (item.phase == 'connecting') {
       item.phase = null;
       notifyListeners();
     }
+    if (firstBytes) _diag(item, 'downloading', detail: '');
   }
 
   void _throwIfStalled(DownloadItem item) {
@@ -900,6 +1060,7 @@ class DownloadManager extends ChangeNotifier {
     bool isHls = false,
     int estimatedBytes = 0,
     int formatBitrate = 0,
+    String? extractorSource,
   }) {
     final item = DownloadItem(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
@@ -918,6 +1079,11 @@ class DownloadManager extends ChangeNotifier {
       isHls: isHls,
       estimatedBytes: estimatedBytes,
       formatBitrate: formatBitrate,
+      extractorSource: (extractorSource == null || extractorSource.isEmpty)
+          ? null
+          : extractorSource,
+      urlFetchedAt: DateTime.now().millisecondsSinceEpoch,
+      diagStage: 'queued',
     );
     items.insert(0, item);
     persist();
@@ -984,6 +1150,7 @@ class DownloadManager extends ChangeNotifier {
   /// dying hours into a multi-GB download (muxing briefly needs ~2.2x the
   /// final size). Skipped when the size or the free space is unknown.
   Future<void> _checkStorage(DownloadItem item) async {
+    _diag(item, 'storage', detail: '');
     final total = max(item.totalBytes, item.estimatedBytes);
     final needed = neededFreeBytes(
       totalBytes: total,
@@ -1001,6 +1168,7 @@ class DownloadManager extends ChangeNotifier {
     }
     if (free == null || free <= 0) return;
     if (free < needed) {
+      _diag(item, 'storage', detail: 'need ${formatBytes(needed)} free');
       throw _StorageFull(
         'Not enough storage: need about ${formatBytes(needed)} free, '
         'only ${formatBytes(free)} available. / '
@@ -1076,6 +1244,10 @@ class DownloadManager extends ChangeNotifier {
     item.pauseRequested = false;
     item.error = null;
     item.phase = null;
+    item.diagStage = 'queued';
+    item.diagDetail = null;
+    item.diagRetries = 0;
+    item.diagRefreshes = 0;
     item.totalBytes = initialTotalBytes(
       totalBytes: item.totalBytes,
       estimatedBytes: item.estimatedBytes,
@@ -1162,8 +1334,16 @@ class DownloadManager extends ChangeNotifier {
   }
 
   /// Attach the captured YouTube session cookies to googlevideo /
-  /// manifest / youtube requests so bot-walled media URLs open up.
-  void _applySessionHeaders(HttpClientRequest req, String url) {
+  /// manifest / youtube requests ONLY when [item] opted into cookie mode
+  /// after an unauthenticated 403. Default is no cookies: downloads must
+  /// work without login, and stale saved cookies can themselves cause
+  /// 403/LOGIN_REQUIRED failures.
+  void _applySessionHeaders(
+    HttpClientRequest req,
+    String url, {
+    DownloadItem? item,
+  }) {
+    if (item != null && !item.useCookiesForMedia) return;
     final cookies = VideoSession.youtubeCookies;
     if (cookies == null) return;
     final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
@@ -1172,6 +1352,25 @@ class DownloadManager extends ChangeNotifier {
         host.contains('youtu.be')) {
       req.headers.set('Cookie', cookies);
     }
+  }
+
+  /// On a 403/410, toggle cookie mode ONCE and retry the same URL before
+  /// refreshing it: without-cookies -> with saved cookies (optional
+  /// enhancement), or with-cookies -> without (stale cookies causing the
+  /// refusal). Returns true when the caller should retry immediately.
+  bool _toggleCookieMode(DownloadItem item) {
+    if (item.cookieModeToggled) return false;
+    if (!item.useCookiesForMedia && !VideoSession.isLoggedIn) return false;
+    item.cookieModeToggled = true;
+    item.useCookiesForMedia = !item.useCookiesForMedia;
+    _diag(
+      item,
+      item.diagStage ?? 'connecting',
+      detail: item.useCookiesForMedia
+          ? 'HTTP 403, retry with cookies'
+          : 'HTTP 403, retry without cookies',
+    );
+    return true;
   }
 
   HttpClient _newClient(DownloadItem item) {
@@ -1202,15 +1401,41 @@ class DownloadManager extends ChangeNotifier {
   /// start returning HTTP 403 even for sequential range chunks. The fix is
   /// to re-fetch a FRESH media URL for the same video/format from the
   /// original page URL and continue from the current position.
+  final Map<String, Future<bool>> _refreshInFlight = {};
+
+  /// Refresh the media URL from the source page. Concurrent video+audio
+  /// refreshes for the same stream share one extraction. The extraction
+  /// is time-boxed to 20 s (well under the 30 s zero-byte watchdog) and
+  /// runs unauthenticated first; its real failure (LOGIN_REQUIRED,
+  /// HTTP 403, timeout) lands in the diagnostic line instead of being
+  /// swallowed behind a generic no-data error.
   Future<bool> _refreshYouTubeUrl(
+    DownloadItem item, {
+    bool audio = false,
+  }) {
+    final key = '${item.id}:${audio ? 'audio' : 'video'}';
+    return _refreshInFlight.putIfAbsent(key, () async {
+      try {
+        return await _refreshYouTubeUrlInner(item, audio: audio);
+      } finally {
+        _refreshInFlight.remove(key);
+      }
+    });
+  }
+
+  Future<bool> _refreshYouTubeUrlInner(
     DownloadItem item, {
     bool audio = false,
   }) async {
     final source = item.sourceUrl;
     if (source == null || !isYouTubeUrl(source)) return false;
     if (item.stallTimeoutRequested || item.pauseRequested) return false;
+    _diag(item, audio ? 'refresh-audio' : 'refresh', detail: '');
     try {
-      final info = await fetchYouTube(source);
+      final info = await fetchYouTube(
+        source,
+        budget: const Duration(seconds: 20),
+      );
       // The zero-byte watchdog may have fired while extraction ran; do
       // not mutate a failed item or keep retry loops alive.
       if (item.stallTimeoutRequested || item.pauseRequested) return false;
@@ -1218,7 +1443,10 @@ class DownloadManager extends ChangeNotifier {
         // Paired-audio refresh, or an audio-only HLS item (its main stream
         // is the audio playlist, matched as the best audio format).
         final matched = matchFormat(info.formats, audioOnly: true);
-        if (matched == null) return false;
+        if (matched == null) {
+          _diag(item, 'refresh', detail: 'no matching audio format');
+          return false;
+        }
         if (audio) {
           item.audioUrl = matched.url;
           if (matched.sizeBytes != null && matched.sizeBytes! > 0) {
@@ -1233,13 +1461,26 @@ class DownloadManager extends ChangeNotifier {
           height: item.formatHeight,
           audioOnly: false,
         );
-        if (matched == null) return false;
+        if (matched == null) {
+          _diag(item, 'refresh', detail: 'no matching format');
+          return false;
+        }
         item.url = matched.url;
         if (matched.audioUrl != null) item.audioUrl = matched.audioUrl;
       }
+      item.extractorSource =
+          info.extractor.isEmpty ? item.extractorSource : info.extractor;
+      item.urlFetchedAt = DateTime.now().millisecondsSinceEpoch;
+      // Fresh URL, still no media bytes: next stage gets its own window.
+      _rearmWatchdogIfNoBytes(item);
       persist();
       return true;
-    } catch (_) {
+    } catch (e) {
+      _diag(
+        item,
+        audio ? 'refresh-audio' : 'refresh',
+        detail: diagDetailForError(e),
+      );
       return false;
     }
   }
@@ -1251,12 +1492,13 @@ class DownloadManager extends ChangeNotifier {
     bool retried = false,
   }) async {
     _throwIfStalled(item);
+    _diag(item, 'probe', detail: '');
     final req = await client
         .getUrl(Uri.parse(item.url))
-        .timeout(const Duration(seconds: 30));
-    _applySessionHeaders(req, item.url);
+        .timeout(const Duration(seconds: 15));
+    _applySessionHeaders(req, item.url, item: item);
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
-    final resp = await req.close().timeout(const Duration(seconds: 30));
+    final resp = await req.close().timeout(const Duration(seconds: 15));
     final disposition = resp.headers.value('content-disposition') ?? '';
     final fnMatch = RegExp(r'''filename\*?=(?:UTF-8'')?"?([^";]+)"?''')
         .firstMatch(disposition);
@@ -1280,11 +1522,16 @@ class DownloadManager extends ChangeNotifier {
           .drain<void>()
           .timeout(const Duration(seconds: 10))
           .catchError((_) {});
-      if ((code == 403 || code == 410) &&
-          !retried &&
-          !item.pauseRequested &&
-          await _refreshYouTubeUrl(item)) {
-        return _probe(item, client, retried: true);
+      _diag(item, 'probe', detail: 'HTTP $code');
+      if ((code == 403 || code == 410) && !item.pauseRequested) {
+        // Same URL, other cookie mode first (stale cookies can cause
+        // 403s; saved cookies can also clear them — either way optional).
+        if (_toggleCookieMode(item)) {
+          return _probe(item, client, retried: retried);
+        }
+        if (!retried && await _refreshYouTubeUrl(item)) {
+          return _probe(item, client, retried: true);
+        }
       }
       throw HttpException('HTTP $code');
     }
@@ -1298,6 +1545,8 @@ class DownloadManager extends ChangeNotifier {
     if (item.audioBytes > 0 && item.totalBytes > 0) {
       item.totalBytes += item.audioBytes;
     }
+    _diag(item, 'probe', detail: 'ok');
+    _rearmWatchdogIfNoBytes(item);
     return acceptRanges;
   }
 
@@ -1307,6 +1556,10 @@ class DownloadManager extends ChangeNotifier {
     item.error = null;
     item.bytesReceivedThisRun = 0;
     item.stallTimeoutRequested = false;
+    item.useCookiesForMedia = false;
+    item.cookieModeToggled = false;
+    item.diagRetries = 0;
+    item.diagRefreshes = 0;
     item.totalBytes = initialTotalBytes(
       totalBytes: item.totalBytes,
       estimatedBytes: item.estimatedBytes,
@@ -1322,6 +1575,30 @@ class DownloadManager extends ChangeNotifier {
       // Fail fast on storage using the estimate, before any bytes move.
       await _checkStorage(item);
       if (item.pauseRequested) throw const _Paused();
+      // Resumed item with a stale/unknown-age media URL: refresh BEFORE
+      // the first playlist/probe fetch, unauthenticated first, instead
+      // of eating a 403 + backoff + refresh inside the connecting stage.
+      if (item.sourceUrl != null &&
+          isYouTubeUrl(item.sourceUrl!) &&
+          urlIsStale(
+            fetchedAtMs: item.urlFetchedAt,
+            nowMs: DateTime.now().millisecondsSinceEpoch,
+          )) {
+        final refreshed = await _refreshYouTubeUrl(item);
+        if (item.pauseRequested) throw const _Paused();
+        if (!refreshed && isLoginWallText(item.diagDetail)) {
+          // Bot-walled without login: say exactly that (login optional),
+          // do not burn the watchdog on a doomed playlist fetch.
+          throw VideoExtractException(
+            stallErrorMessage(
+              detail: item.diagDetail,
+              loggedIn: VideoSession.isLoggedIn,
+            ),
+          );
+        }
+        // Other refresh failures: the stored URL may still work; the
+        // playlist/probe stage will surface its own real error.
+      }
       if (item.isHls) {
         await _runHls(item, client);
         return;
@@ -1395,10 +1672,16 @@ class DownloadManager extends ChangeNotifier {
         item.status = DlStatus.paused;
       } else if (item.stallTimeoutRequested) {
         item.status = DlStatus.failed;
-        item.error = noBytesTimeoutMessage();
+        item.error = stallErrorMessage(
+          detail: item.diagDetail,
+          loggedIn: VideoSession.isLoggedIn,
+        );
       } else {
         item.status = DlStatus.failed;
         item.error = '$e';
+        if (item.diagDetail == null) {
+          item.diagDetail = diagDetailForError(e);
+        }
       }
       item.speedBps = 0;
     } finally {
@@ -1444,6 +1727,8 @@ class DownloadManager extends ChangeNotifier {
     item.savePath = finalPath;
     item.phase = null;
     item.error = null;
+    item.diagStage = 'done';
+    item.diagDetail = null;
     item.status = DlStatus.completed;
     item.speedBps = 0;
     onItemCompleted?.call(item);
@@ -1483,6 +1768,7 @@ class DownloadManager extends ChangeNotifier {
       } else {
         // Show finalize progress instead of stale 100% download progress.
         item.phase = 'merging';
+        item.diagStage = 'merging';
         item.speedBps = 0;
         persist();
         notifyListeners();
@@ -1524,6 +1810,8 @@ class DownloadManager extends ChangeNotifier {
       final out = File(finalPath);
       if (await out.exists()) await out.delete();
       item.error = muxFailureMessage(result.error);
+      item.diagStage = 'merging';
+      item.diagDetail = result.error;
       persist();
       notifyListeners();
       if (attempt == 0) {
@@ -1638,15 +1926,18 @@ class DownloadManager extends ChangeNotifier {
     required bool audioStream,
   }) async {
     var failures = 0;
+    var refreshes = 0;
+    final stage = audioStream ? 'playlist-audio' : 'playlist-video';
+    _diag(item, stage, detail: '', retries: 0, refreshes: 0);
     while (true) {
       _throwIfStalled(item);
       final playlistUrl = audioStream ? item.audioUrl! : item.url;
       try {
         final req = await client
             .getUrl(Uri.parse(playlistUrl))
-            .timeout(const Duration(seconds: 30));
-        _applySessionHeaders(req, playlistUrl);
-        final resp = await req.close().timeout(const Duration(seconds: 30));
+            .timeout(const Duration(seconds: 15));
+        _applySessionHeaders(req, playlistUrl, item: item);
+        final resp = await req.close().timeout(const Duration(seconds: 15));
         if (resp.statusCode != 200) {
           final code = resp.statusCode;
           await resp
@@ -1658,11 +1949,19 @@ class DownloadManager extends ChangeNotifier {
         final body = await resp
             .transform(utf8.decoder)
             .join()
-            .timeout(const Duration(seconds: 30));
+            .timeout(const Duration(seconds: 15));
         final parsed = parseHlsSegments(body, baseUrl: playlistUrl);
         if (parsed.urls.isEmpty) {
           throw const HttpException('HLS playlist has no segments');
         }
+        _diag(
+          item,
+          stage,
+          detail: 'ok, ${parsed.urls.length} segments',
+          retries: failures,
+          refreshes: refreshes,
+        );
+        _rearmWatchdogIfNoBytes(item);
         return parsed;
       } on _Paused {
         rethrow;
@@ -1673,22 +1972,60 @@ class DownloadManager extends ChangeNotifier {
         final code = e is HttpException
             ? int.tryParse(e.message.replaceAll('HTTP ', ''))
             : null;
+        failures++;
+        _diag(
+          item,
+          stage,
+          detail: diagDetailForError(e),
+          retries: failures,
+          refreshes: refreshes,
+        );
         if (code == 403 || code == 410) {
+          // Same playlist URL, other cookie mode first: stale saved
+          // cookies can cause 403s, and saved cookies can clear them.
+          // Either way login stays optional.
+          if (_toggleCookieMode(item)) continue;
           // Expired playlist: refresh and retry, backoff capped at 30 s.
-          // Deliberately no small attempt cap — see section comment.
-          failures++;
           final backoffMs = min(30000, 500 << min(failures, 6));
           await Future.delayed(Duration(milliseconds: backoffMs));
           if (item.pauseRequested) throw const _Paused();
+          _throwIfStalled(item);
           // Cap total failures even when refresh 'succeeds': parallel
           // workers can trigger persistent 403s and an uncapped
           // refresh-retry loop hung downloads at 0 B forever (v1.4.2).
-          if (failures >= 10) rethrow;
-          await _refreshYouTubeUrl(item, audio: audioStream);
+          // While still at zero bytes the cap is much tighter, so the
+          // connecting stage fails with its real error in bounded time.
+          final cap = item.bytesReceivedThisRun == 0 ? 3 : 10;
+          if (failures >= cap) {
+            final detail = item.diagDetail;
+            if (detail != null && isLoginWallText(detail)) {
+              throw VideoExtractException(
+                stallErrorMessage(
+                  detail: detail,
+                  loggedIn: VideoSession.isLoggedIn,
+                ),
+              );
+            }
+            rethrow;
+          }
+          refreshes++;
+          final refreshed = await _refreshYouTubeUrl(item, audio: audioStream);
+          _diag(item, stage, retries: failures, refreshes: refreshes);
+          if (!refreshed && item.bytesReceivedThisRun == 0 && failures >= 2) {
+            // Refresh itself is failing at zero bytes: surface ITS error
+            // (LOGIN_REQUIRED / HTTP / timeout), not another playlist 403.
+            throw VideoExtractException(
+              stallErrorMessage(
+                detail: item.diagDetail ?? 'HTTP $code',
+                loggedIn: VideoSession.isLoggedIn,
+              ),
+            );
+          }
           continue;
         }
-        failures++;
-        if (failures >= 10) rethrow;
+        if (failures >= (item.bytesReceivedThisRun == 0 ? 3 : 10)) {
+          rethrow;
+        }
         final backoffMs = min(30000, 500 << min(failures, 6));
         await Future.delayed(Duration(milliseconds: backoffMs));
       }
@@ -1911,7 +2248,7 @@ class DownloadManager extends ChangeNotifier {
           final req = await client
               .getUrl(Uri.parse(url))
               .timeout(const Duration(seconds: 30));
-          _applySessionHeaders(req, url);
+          _applySessionHeaders(req, url, item: item);
           final resp = await req.close().timeout(const Duration(seconds: 30));
           if (resp.statusCode != 200) {
             final code = resp.statusCode;
@@ -1966,7 +2303,15 @@ class DownloadManager extends ChangeNotifier {
           final code = e is HttpException
               ? int.tryParse(e.message.replaceAll('HTTP ', ''))
               : null;
+          _diag(
+            item,
+            audioStream ? 'segments-audio' : 'segments-video',
+            detail: diagDetailForError(e),
+            retries: attempts,
+            refreshes: refreshes,
+          );
           if (code == 403 || code == 410) {
+            if (_toggleCookieMode(item)) continue;
             // Segment/playlist URL expired: refresh once (shared across
             // workers) and retry at the same index. No low cap
             // (multi-GB safe), backoff capped at 30 s.
@@ -2112,7 +2457,7 @@ class DownloadManager extends ChangeNotifier {
     final req = await client
         .getUrl(Uri.parse(item.url))
         .timeout(const Duration(seconds: 30));
-    _applySessionHeaders(req, item.url);
+    _applySessionHeaders(req, item.url, item: item);
     final useRange = acceptRanges && item.videoBytes > 0;
     if (useRange) {
       req.headers.set(
@@ -2126,6 +2471,7 @@ class DownloadManager extends ChangeNotifier {
           .drain<void>()
           .timeout(const Duration(seconds: 10))
           .catchError((_) {});
+      _diag(item, 'segment', detail: 'HTTP ${resp.statusCode}');
       throw HttpException('HTTP ${resp.statusCode}');
     }
     if (useRange && resp.statusCode == 200 && seg.start + seg.downloaded > 0) {
@@ -2181,7 +2527,7 @@ class DownloadManager extends ChangeNotifier {
         final req = await client
             .getUrl(Uri.parse(chunkUrlFor(item.url, pos, chunkEnd)))
             .timeout(const Duration(seconds: 30));
-        _applySessionHeaders(req, item.url);
+        _applySessionHeaders(req, item.url, item: item);
         if (!isGoogleVideoUrl(item.url)) {
           req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
         }
@@ -2195,13 +2541,14 @@ class DownloadManager extends ChangeNotifier {
               .timeout(const Duration(seconds: 10))
               .catchError((_) {});
           // Per-URL byte budget exhausted: get a fresh URL, retry same pos.
-          if ((code == 403 || code == 410) &&
-              refreshes < 30 &&
-              !item.pauseRequested &&
-              await _refreshYouTubeUrl(item)) {
-            refreshes++;
-            await Future.delayed(const Duration(milliseconds: 500));
-            continue;
+          _diag(item, 'segment', detail: 'HTTP $code', refreshes: refreshes);
+          if ((code == 403 || code == 410) && !item.pauseRequested) {
+            if (_toggleCookieMode(item)) continue;
+            if (refreshes < 30 && await _refreshYouTubeUrl(item)) {
+              refreshes++;
+              await Future.delayed(const Duration(milliseconds: 500));
+              continue;
+            }
           }
           throw HttpException('HTTP $code');
         }
@@ -2251,7 +2598,7 @@ class DownloadManager extends ChangeNotifier {
           final req = await client
               .getUrl(Uri.parse(chunkUrlFor(item.audioUrl!, pos, chunkEnd)))
               .timeout(const Duration(seconds: 30));
-          _applySessionHeaders(req, item.audioUrl!);
+          _applySessionHeaders(req, item.audioUrl!, item: item);
           if (!isGoogleVideoUrl(item.audioUrl!)) {
             req.headers.set(HttpHeaders.rangeHeader, 'bytes=$pos-$chunkEnd');
           }
@@ -2264,13 +2611,15 @@ class DownloadManager extends ChangeNotifier {
                 .drain<void>()
                 .timeout(const Duration(seconds: 10))
                 .catchError((_) {});
-            if ((code == 403 || code == 410) &&
-                refreshes < 30 &&
-                !item.pauseRequested &&
-                await _refreshYouTubeUrl(item, audio: true)) {
-              refreshes++;
-              await Future.delayed(const Duration(milliseconds: 500));
-              continue;
+            _diag(item, 'audio', detail: 'HTTP $code', refreshes: refreshes);
+            if ((code == 403 || code == 410) && !item.pauseRequested) {
+              if (_toggleCookieMode(item)) continue;
+              if (refreshes < 30 &&
+                  await _refreshYouTubeUrl(item, audio: true)) {
+                refreshes++;
+                await Future.delayed(const Duration(milliseconds: 500));
+                continue;
+              }
             }
             throw HttpException('Audio download failed (HTTP $code)');
           }
@@ -2302,7 +2651,7 @@ class DownloadManager extends ChangeNotifier {
     final req = await client
         .getUrl(Uri.parse(item.audioUrl!))
         .timeout(const Duration(seconds: 30));
-    _applySessionHeaders(req, item.audioUrl!);
+    _applySessionHeaders(req, item.audioUrl!, item: item);
     if (existing > 0) {
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=$existing-');
     }
@@ -2312,6 +2661,7 @@ class DownloadManager extends ChangeNotifier {
           .drain<void>()
           .timeout(const Duration(seconds: 10))
           .catchError((_) {});
+      _diag(item, 'audio', detail: 'HTTP ${resp.statusCode}');
       throw HttpException('Audio download failed (HTTP ${resp.statusCode})');
     }
     var append = existing > 0 && resp.statusCode == 206;
@@ -2775,6 +3125,16 @@ class DownloadTile extends StatelessWidget {
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),
+            if (item.diagnosticLine != null)
+              Text(
+                item.diagnosticLine!,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
           ],
         ),
         trailing: Row(
@@ -3109,6 +3469,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
         isHls: chosen.isHls,
         estimatedBytes: estimateFormatBytes(chosen, info.durationSeconds) ?? 0,
         formatBitrate: chosen.bitrate ?? 0,
+        extractorSource: info.extractor,
       );
       if (mounted) Navigator.pop(context);
     } catch (e) {
@@ -3398,7 +3759,7 @@ class SettingsPage extends StatelessWidget {
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.info_outline),
-              title: const Text('SS Download Manager v1.4.4'),
+              title: const Text('SS Download Manager v1.4.5'),
               subtitle: Text(manager.t('freeNote')),
             ),
           ],
@@ -3532,6 +3893,7 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
       isHls: chosen.isHls,
       estimatedBytes: estimateFormatBytes(chosen, info.durationSeconds) ?? 0,
       formatBitrate: chosen.bitrate ?? 0,
+      extractorSource: info.extractor,
     );
   }
 }
