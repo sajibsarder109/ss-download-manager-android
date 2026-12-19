@@ -739,26 +739,64 @@ VideoInfo? parseHlsMaster(
   );
 }
 
-/// Parse an HLS media playlist into segment URLs (in order) and the total
-/// duration in seconds (sum of #EXTINF). Relative segment URLs are resolved
-/// against [baseUrl]. Pure function (testable).
-({List<String> urls, double durationSeconds}) parseHlsSegments(
+/// Parse an HLS media playlist into segment URLs (in order), the total
+/// duration in seconds (sum of #EXTINF) and a parallel list of HTTP
+/// Range header values (null = whole resource). Relative segment URLs
+/// are resolved against [baseUrl]. Pure function (testable).
+///
+/// #EXT-X-MAP init segments (fMP4) are included in sequence as a
+/// segment of their own — ignoring them concatenates fragments without
+/// their init segment and the extractor then reads only the first
+/// fragment. #EXT-X-BYTERANGE segments carry their byte range so the
+/// downloader fetches exactly that slice instead of the whole file
+/// once per segment.
+({List<String> urls, double durationSeconds, List<String?> ranges})
+    parseHlsSegments(
   String playlist, {
   String baseUrl = '',
 }) {
   final urls = <String>[];
+  final ranges = <String?>[];
   var duration = 0.0;
+  String? pendingRange;
+  var nextRangeStart = 0;
+
+  String? rangeHeader(String spec) {
+    // "length[@offset]"; offset defaults to the end of the last range.
+    final parts = spec.trim().split('@');
+    final length = int.tryParse(parts.first);
+    if (length == null || length <= 0) return null;
+    final start = parts.length > 1
+        ? (int.tryParse(parts[1]) ?? nextRangeStart)
+        : nextRangeStart;
+    nextRangeStart = start + length;
+    return 'bytes=$start-${start + length - 1}';
+  }
+
   for (final raw in playlist.split('\n')) {
     final line = raw.trim();
     if (line.isEmpty) continue;
-    if (line.startsWith('#EXTINF:')) {
+    if (line.startsWith('#EXT-X-MAP:')) {
+      final attrs = parseHlsAttributes(line.substring('#EXT-X-MAP:'.length));
+      final uri = attrs['URI'];
+      if (uri != null && uri.isNotEmpty) {
+        urls.add(_resolveHlsUrl(uri, baseUrl));
+        ranges.add(
+          attrs['BYTERANGE'] == null ? null : rangeHeader(attrs['BYTERANGE']!),
+        );
+      }
+    } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
+      pendingRange = rangeHeader(line.substring('#EXT-X-BYTERANGE:'.length));
+    } else if (line.startsWith('#EXTINF:')) {
       final value = line.substring('#EXTINF:'.length).split(',').first;
       duration += double.tryParse(value) ?? 0;
     } else if (!line.startsWith('#')) {
       urls.add(_resolveHlsUrl(line, baseUrl));
+      ranges.add(pendingRange);
+      pendingRange = null;
     }
   }
-  return (urls: urls, durationSeconds: duration);
+  return (urls: urls, durationSeconds: duration, ranges: ranges);
 }
 
 /// InnerTube clients tried in order: VISIONOS first (returns an HLS

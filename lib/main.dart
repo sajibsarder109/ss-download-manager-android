@@ -9,6 +9,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:ui' show ImageFilter;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -83,8 +84,19 @@ int chooseFinalBytes({required int actualBytes, required int knownBytes}) =>
 
 /// AAC sample rates by sampling-frequency index (ISO/IEC 14496-3).
 const aacSampleRates = [
-  96000, 88200, 64000, 48000, 44100, 32000,
-  24000, 22050, 16000, 12000, 11025, 8000, 7350,
+  96000,
+  88200,
+  64000,
+  48000,
+  44100,
+  32000,
+  24000,
+  22050,
+  16000,
+  12000,
+  11025,
+  8000,
+  7350,
 ];
 
 /// 2-byte AudioSpecificConfig for AAC (default LC, object type 2), the
@@ -143,6 +155,26 @@ List<AdtsFrame>? adtsFrameChain(List<int> bytes) {
     offset += frameLength;
   }
   return frames.isEmpty ? null : frames;
+}
+
+/// Length in bytes of an ID3v2 tag at the start of [head] (10-byte
+/// header + syncsafe size + optional footer), or 0 when [head] does not
+/// start with an ID3v2 tag. Separate HLS audio renditions are commonly
+/// raw ADTS segments each prefixed with an ID3 tag carrying the
+/// segment timestamp; concatenating them verbatim leaves ID3 tags
+/// mid-file, and Android's AAC extractor stops at the first internal
+/// tag — v1.4.7 extracted only 133 frames (~3 s) of a 212 s video.
+/// Segment concatenation strips the tag from each audio segment, and
+/// the Kotlin muxer additionally scans ADTS parts frame-by-frame
+/// skipping ID3 tags, so already-downloaded parts also extract fully.
+int id3v2TagLength(List<int> head) {
+  if (head.length < 10) return 0;
+  if (head[0] != 0x49 || head[1] != 0x44 || head[2] != 0x33) return 0;
+  // Syncsafe size: 7 bits per byte; a set high bit means not ID3v2.
+  if ((head[6] | head[7] | head[8] | head[9]) & 0x80 != 0) return 0;
+  final size = (head[6] << 21) | (head[7] << 14) | (head[8] << 7) | head[9];
+  final footer = (head[5] & 0x10) != 0 ? 10 : 0;
+  return 10 + size + footer;
 }
 
 /// Timestamp origins for muxing two separately-downloaded renditions.
@@ -215,8 +247,7 @@ class MuxResult {
     if (!success || audioSamples <= 0 || !hasAudioTrack) return false;
     if (firstVideoUs < 0 || firstAudioUs < 0) return false;
     if ((firstAudioUs - firstVideoUs).abs() > 2000000) return false;
-    if (videoDurationUs > 10000000 &&
-        audioDurationUs * 2 < videoDurationUs) {
+    if (videoDurationUs > 10000000 && audioDurationUs * 2 < videoDurationUs) {
       return false;
     }
     return true;
@@ -257,12 +288,34 @@ MuxResult parseMuxResult(Object? raw) {
   );
 }
 
+/// Exact mux failure detail with platform wrappers stripped. The Kotlin
+/// muxer throws with the decisive numbers ("Audio too short: 0s vs video
+/// 612s (28687 audio samples)"), but the method channel wraps that in
+/// PlatformException(...) and Dart stringifies it — the wrapper must not
+/// push the numbers past the tile's truncation point (v1.4.7 screenshot:
+/// only the bilingual base text was readable, the detail was cut off).
+String cleanMuxDetail(String? detail) {
+  if (detail == null) return '';
+  var out = detail.trim();
+  final wrapped = RegExp(r'^PlatformException\([^,]+,\s*(.*?)(?:,\s*null)*\)$')
+      .firstMatch(out);
+  if (wrapped != null) out = wrapped.group(1)!.trim();
+  out = out.replaceAll(RegExp(r'\s+'), ' ');
+  return out;
+}
+
 /// Bilingual, user-visible mux failure (shown in the item error field;
-/// the item stays resumable instead of completing without sound).
-String muxFailureMessage(String? detail) {
-  final base = 'Audio merge failed — tap resume to retry. / '
-      'অডিও জোড়া দেওয়া যায়নি — আবার চেষ্টা করতে resume চাপুন।';
-  return (detail == null || detail.isEmpty) ? base : '$base ($detail)';
+/// the item stays resumable instead of completing without sound). The
+/// exact detail comes FIRST so a screenshot always shows the numbers,
+/// even if the tail is truncated.
+String muxFailureMessage(String? detail, {bool retrying = false}) {
+  final clean = cleanMuxDetail(detail);
+  final base = retrying
+      ? 'Audio merge failed, re-downloading audio to retry. / '
+          'অডিও জোড়া দেওয়া যায়নি, আবার চেষ্টার জন্য অডিও নামানো হচ্ছে।'
+      : 'Audio merge failed — tap resume to retry. / '
+          'অডিও জোড়া দেওয়া যায়নি — আবার চেষ্টা করতে resume চাপুন।';
+  return clean.isEmpty ? base : '$clean — $base';
 }
 
 /// Persisted HLS segment counters are only trustworthy when the part file
@@ -368,7 +421,7 @@ String sanitizeDiagDetail(String text) {
       .replaceAll(RegExp(r'https?://\S+'), '<url>')
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
-  if (out.length > 90) out = '${out.substring(0, 90)}…';
+  if (out.length > 160) out = '${out.substring(0, 160)}…';
   return out;
 }
 
@@ -1166,7 +1219,16 @@ class DownloadManager extends ChangeNotifier {
     int? refreshes,
   }) {
     item.diagStage = stage;
-    if (detail != null) item.diagDetail = detail.isEmpty ? null : detail;
+    // A mux failure detail ("mux …") survives the audio re-download
+    // retry: playlist/downloading stage transitions clear the detail,
+    // which hid the exact merge error in the v1.4.7 screenshot. Only a
+    // new non-empty detail (or success/completion) replaces it.
+    final keepMuxDetail = detail != null &&
+        detail.isEmpty &&
+        (item.diagDetail?.startsWith('mux ') ?? false);
+    if (detail != null && !keepMuxDetail) {
+      item.diagDetail = detail.isEmpty ? null : detail;
+    }
     if (retries != null) item.diagRetries = retries;
     if (refreshes != null) item.diagRefreshes = refreshes;
     persist();
@@ -1974,9 +2036,20 @@ class DownloadManager extends ChangeNotifier {
       // video part is kept either way so resume never re-downloads it.
       final out = File(finalPath);
       if (await out.exists()) await out.delete();
-      item.error = muxFailureMessage(result.error);
+      // Detail first, and kept on the diagnostic line through the audio
+      // re-download retry (see _diag), so any screenshot during or after
+      // the retry names the exact mux failure. Bounded: exactly one
+      // audio re-download + retry, then Failed with this same detail.
+      // Include audio part size + segment count so a screenshot
+      // distinguishes a truncated audio download (small part) from an
+      // extractor stopping early on a full-size part.
+      final audioPartBytes = await safeFileLength(audioPart);
+      final detail = '${cleanMuxDetail(result.error)} '
+          '[audio part ${formatBytes(audioPartBytes)}, '
+          '${item.hlsAudioSegDone} segs]';
+      item.error = muxFailureMessage(detail, retrying: attempt == 0);
       item.diagStage = 'merging';
-      item.diagDetail = result.error;
+      item.diagDetail = 'mux ${sanitizeDiagDetail(detail)}';
       persist();
       notifyListeners();
       if (attempt == 0) {
@@ -2085,7 +2158,8 @@ class DownloadManager extends ChangeNotifier {
   /// refreshed from the source page and retried with backoff, without a low
   /// cap (a multi-GB download may outlive many playlist URLs); other errors
   /// retry up to 10 times with exponential backoff.
-  Future<({List<String> urls, double durationSeconds})> _fetchHlsPlaylist(
+  Future<({List<String> urls, double durationSeconds, List<String?> ranges})>
+      _fetchHlsPlaylist(
     DownloadItem item,
     HttpClient client, {
     required bool audioStream,
@@ -2222,6 +2296,7 @@ class DownloadManager extends ChangeNotifier {
       audioStream: audioStream,
     );
     var segUrls = playlist.urls;
+    var segRanges = playlist.ranges;
     if (!audioStream) {
       // Estimate the final size from bitrate x playlist duration when the
       // picker could not, and always surface a known total (exact or
@@ -2359,6 +2434,7 @@ class DownloadManager extends ChangeNotifier {
             audioStream: audioStream,
           );
           segUrls = playlist.urls;
+          segRanges = playlist.ranges;
           return true;
         } finally {
           refreshing = null;
@@ -2412,8 +2488,13 @@ class DownloadManager extends ChangeNotifier {
               .getUrl(Uri.parse(url))
               .timeout(const Duration(seconds: 30));
           _applySessionHeaders(req, url, item: item);
+          // #EXT-X-BYTERANGE segment: fetch exactly its byte slice.
+          final range = index < segRanges.length ? segRanges[index] : null;
+          if (range != null) {
+            req.headers.set(HttpHeaders.rangeHeader, range);
+          }
           final resp = await req.close().timeout(const Duration(seconds: 30));
-          if (resp.statusCode != 200) {
+          if (resp.statusCode != 200 && resp.statusCode != 206) {
             final code = resp.statusCode;
             await resp
                 .drain<void>()
@@ -2543,9 +2624,18 @@ class DownloadManager extends ChangeNotifier {
       final concatTmp = File('${file.path}.concat.tmp');
       final out = await concatTmp.open(mode: FileMode.write);
       try {
-        Future<void> copyInto(File src) async {
+        Future<void> copyInto(File src, {bool stripId3 = false}) async {
           final raf = await src.open();
           try {
+            if (stripId3) {
+              // ADTS audio segments carry an ID3 tag each; leaving them
+              // mid-file stops Android's AAC extractor at the first
+              // internal tag (133 frames of a 212 s video, v1.4.7).
+              final head = Uint8List(10);
+              final read = await raf.readInto(head);
+              final skip = id3v2TagLength(head.sublist(0, read));
+              await raf.setPosition(skip);
+            }
             final buf = Uint8List(1024 * 1024);
             while (true) {
               final n = await raf.readInto(buf);
@@ -2558,8 +2648,15 @@ class DownloadManager extends ChangeNotifier {
         }
 
         if (baseCount > 0) await copyInto(file);
+        // Strip ID3 from audio segments (paired audio, or audio-only
+        // main stream); TS video segments never start with ID3.
+        final stripId3 =
+            audioStream || (item.audioUrl == null && item.formatHeight == null);
         for (var i = baseCount; i < segUrls.length; i++) {
-          await copyInto(File('${segDir.path}/${hlsSegmentFileName(i)}'));
+          await copyInto(
+            File('${segDir.path}/${hlsSegmentFileName(i)}'),
+            stripId3: stripId3,
+          );
         }
         await out.flush();
       } finally {
@@ -2910,6 +3007,178 @@ void main() async {
   runApp(const SsdmApp());
 }
 
+/// Liquid Glass theme: colorful gradient backdrop (see
+/// [GlassBackground]) with frosted translucent surfaces, light borders
+/// and rounded corners. Blur is limited to a few fixed areas (stats
+/// card, search bar, app bar, bottom navigation) so long download
+/// lists stay smooth; list cards use translucency + border only.
+ThemeData glassTheme(Brightness brightness) {
+  final dark = brightness == Brightness.dark;
+  final scheme = ColorScheme.fromSeed(
+    seedColor: const Color(0xFF1565C0),
+    brightness: brightness,
+  );
+  final glass = dark
+      ? Colors.white.withValues(alpha: 0.08)
+      : Colors.white.withValues(alpha: 0.55);
+  final glassBorder = dark
+      ? Colors.white.withValues(alpha: 0.18)
+      : Colors.white.withValues(alpha: 0.65);
+  final radius = BorderRadius.circular(20);
+  return ThemeData(
+    useMaterial3: true,
+    colorScheme: scheme,
+    brightness: brightness,
+    scaffoldBackgroundColor: Colors.transparent,
+    appBarTheme: const AppBarTheme(
+      backgroundColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      scrolledUnderElevation: 0,
+    ),
+    cardTheme: CardThemeData(
+      color: glass,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: radius,
+        side: BorderSide(color: glassBorder),
+      ),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: scheme.surface.withValues(alpha: dark ? 0.92 : 0.94),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: BorderSide(color: glassBorder),
+      ),
+    ),
+    navigationBarTheme: NavigationBarThemeData(
+      backgroundColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      indicatorColor: scheme.primary.withValues(alpha: 0.28),
+    ),
+    chipTheme: ChipThemeData(
+      backgroundColor: glass,
+      selectedColor: scheme.primary.withValues(alpha: dark ? 0.45 : 0.30),
+      side: BorderSide(color: glassBorder),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      showCheckmark: true,
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: glass,
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: BorderSide(color: glassBorder),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: BorderSide(color: glassBorder),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: BorderSide(color: scheme.primary, width: 1.5),
+      ),
+    ),
+    floatingActionButtonTheme: FloatingActionButtonThemeData(
+      backgroundColor: scheme.primary.withValues(alpha: 0.88),
+      foregroundColor: Colors.white,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: glassBorder),
+      ),
+    ),
+    listTileTheme: const ListTileThemeData(tileColor: Colors.transparent),
+    dividerTheme: DividerThemeData(color: glassBorder),
+  );
+}
+
+/// Colorful gradient + soft color blobs behind the glass surfaces.
+class GlassBackground extends StatelessWidget {
+  final Widget child;
+  const GlassBackground({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final colors = dark
+        ? const [Color(0xFF0B1026), Color(0xFF14213D), Color(0xFF1B1035)]
+        : const [Color(0xFFDCEEFF), Color(0xFFE6E0FF), Color(0xFFD8F5EE)];
+    Widget blob(Color color, double size) => Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            gradient: RadialGradient(
+              colors: [
+                color.withValues(alpha: dark ? 0.35 : 0.45),
+                Colors.transparent
+              ],
+            ),
+          ),
+        );
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: colors,
+        ),
+      ),
+      child: Stack(
+        children: [
+          Positioned(
+              top: -80, left: -60, child: blob(const Color(0xFF42A5F5), 280)),
+          Positioned(
+              top: 180, right: -100, child: blob(const Color(0xFFAB47BC), 320)),
+          Positioned(
+              bottom: -90, left: 40, child: blob(const Color(0xFF26A69A), 300)),
+          child,
+        ],
+      ),
+    );
+  }
+}
+
+/// Frosted glass container (blur + translucent surface + light border).
+/// Use sparingly — one per fixed screen area, not per list item.
+class GlassCard extends StatelessWidget {
+  final Widget child;
+  final EdgeInsetsGeometry? margin;
+  final EdgeInsetsGeometry? padding;
+  const GlassCard({super.key, required this.child, this.margin, this.padding});
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      margin: margin,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: Container(
+            padding: padding,
+            decoration: BoxDecoration(
+              color: dark
+                  ? Colors.white.withValues(alpha: 0.08)
+                  : Colors.white.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: dark
+                    ? Colors.white.withValues(alpha: 0.18)
+                    : Colors.white.withValues(alpha: 0.65),
+              ),
+            ),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class SsdmApp extends StatelessWidget {
   const SsdmApp({super.key});
   @override
@@ -2921,16 +3190,10 @@ class SsdmApp extends StatelessWidget {
         navigatorKey: navigatorKey,
         debugShowCheckedModeBanner: false,
         themeMode: manager.themeMode,
-        theme: ThemeData(
-          useMaterial3: true,
-          colorSchemeSeed: const Color(0xFF1565C0),
-          brightness: Brightness.light,
-        ),
-        darkTheme: ThemeData(
-          useMaterial3: true,
-          colorSchemeSeed: const Color(0xFF1565C0),
-          brightness: Brightness.dark,
-        ),
+        theme: glassTheme(Brightness.light),
+        darkTheme: glassTheme(Brightness.dark),
+        builder: (context, child) =>
+            GlassBackground(child: child ?? const SizedBox.shrink()),
         home: const HomePage(),
       ),
     );
@@ -3073,6 +3336,16 @@ class _DownloadsPageState extends State<DownloadsPage>
         return Scaffold(
           appBar: AppBar(
             title: Text(manager.t('appTitle')),
+            flexibleSpace: ClipRect(
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: Container(
+                  color: Theme.of(context).brightness == Brightness.dark
+                      ? Colors.white.withValues(alpha: 0.05)
+                      : Colors.white.withValues(alpha: 0.30),
+                ),
+              ),
+            ),
             actions: [
               if (manager.activeCount > 0)
                 Center(
@@ -3108,36 +3381,39 @@ class _DownloadsPageState extends State<DownloadsPage>
           ),
           body: Column(
             children: [
-              Card(
+              GlassCard(
                 margin: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceAround,
-                    children: [
-                      _stat(
-                        manager.t('totalDownloaded'),
-                        formatBytes(manager.totalDownloaded),
-                      ),
-                      _stat(
-                        manager.t('activeSpeed'),
-                        formatSpeed(manager.totalSpeed),
-                      ),
-                      _stat(manager.t('downloading'), '${manager.activeCount}'),
-                    ],
-                  ),
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  children: [
+                    _stat(
+                      manager.t('totalDownloaded'),
+                      formatBytes(manager.totalDownloaded),
+                    ),
+                    _stat(
+                      manager.t('activeSpeed'),
+                      formatSpeed(manager.totalSpeed),
+                    ),
+                    _stat(manager.t('downloading'), '${manager.activeCount}'),
+                  ],
                 ),
               ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-                child: TextField(
-                  decoration: InputDecoration(
-                    prefixIcon: const Icon(Icons.search),
-                    hintText: manager.t('search'),
-                    border: const OutlineInputBorder(),
-                    isDense: true,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                    child: TextField(
+                      decoration: InputDecoration(
+                        prefixIcon: const Icon(Icons.search),
+                        hintText: manager.t('search'),
+                        isDense: true,
+                      ),
+                      onChanged: (v) => setState(() => _query = v),
+                    ),
                   ),
-                  onChanged: (v) => setState(() => _query = v),
                 ),
               ),
               SingleChildScrollView(
@@ -3249,8 +3525,32 @@ class DownloadTile extends StatelessWidget {
     final extra = item.status == DlStatus.downloading && !merging && !connecting
         ? ' • ${formatSpeed(item.speedBps)} • ETA ${formatEta(item.displayTotalBytes - item.downloadedBytes, item.speedBps)}'
         : '';
-    return Card(
+    // Glass tile: translucency + light border over the gradient
+    // backdrop (no per-item blur, so long lists stay smooth).
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
       margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: dark
+              ? [
+                  Colors.white.withValues(alpha: 0.10),
+                  Colors.white.withValues(alpha: 0.04),
+                ]
+              : [
+                  Colors.white.withValues(alpha: 0.62),
+                  Colors.white.withValues(alpha: 0.38),
+                ],
+        ),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: dark
+              ? Colors.white.withValues(alpha: 0.18)
+              : Colors.white.withValues(alpha: 0.65),
+        ),
+      ),
       child: ListTile(
         leading: CircleAvatar(
           backgroundColor: categoryColor(item.category).withValues(alpha: 0.15),
@@ -3285,7 +3585,9 @@ class DownloadTile extends StatelessWidget {
                   fontSize: 12,
                   color: Theme.of(context).colorScheme.error,
                 ),
-                maxLines: 2,
+                // Detail-first error text: enough lines that the exact
+                // numbers are readable in a screenshot, not ellipsized.
+                maxLines: 6,
                 overflow: TextOverflow.ellipsis,
               ),
             if (item.diagnosticLine != null)
@@ -3295,7 +3597,7 @@ class DownloadTile extends StatelessWidget {
                   fontSize: 11,
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
                 ),
-                maxLines: 2,
+                maxLines: 4,
                 overflow: TextOverflow.ellipsis,
               ),
           ],
@@ -3437,6 +3739,24 @@ class _PropertiesDialogState extends State<PropertiesDialog> {
             Text(
               '${manager.t('path')}: ${i.savePath ?? manager.saveDir?.path ?? ''}',
             ),
+            if (i.phase != null) Text('Phase: ${i.phase}'),
+            if (i.error != null) ...[
+              const SizedBox(height: 8),
+              SelectableText(
+                'Error: ${i.error}',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+              ),
+            ],
+            if (i.diagnosticLine != null) ...[
+              const SizedBox(height: 8),
+              SelectableText(
+                'Diagnostic: ${i.diagnosticLine}',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ],
             const SizedBox(height: 8),
             SelectableText(i.url, style: const TextStyle(fontSize: 12)),
             const SizedBox(height: 12),
@@ -4092,23 +4412,42 @@ class _HomePageState extends State<HomePage> {
             index: _tab,
             children: const [DownloadsPage(), BrowserPage(), SettingsPage()],
           ),
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: _tab,
-            onDestinationSelected: (i) => setState(() => _tab = i),
-            destinations: [
-              NavigationDestination(
-                icon: const Icon(Icons.download),
-                label: manager.t('downloads'),
+          bottomNavigationBar: ClipRect(
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: Theme.of(context).brightness == Brightness.dark
+                      ? Colors.white.withValues(alpha: 0.06)
+                      : Colors.white.withValues(alpha: 0.40),
+                  border: Border(
+                    top: BorderSide(
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? Colors.white.withValues(alpha: 0.18)
+                          : Colors.white.withValues(alpha: 0.65),
+                    ),
+                  ),
+                ),
+                child: NavigationBar(
+                  selectedIndex: _tab,
+                  onDestinationSelected: (i) => setState(() => _tab = i),
+                  destinations: [
+                    NavigationDestination(
+                      icon: const Icon(Icons.download),
+                      label: manager.t('downloads'),
+                    ),
+                    NavigationDestination(
+                      icon: const Icon(Icons.language),
+                      label: manager.t('browser'),
+                    ),
+                    NavigationDestination(
+                      icon: const Icon(Icons.settings),
+                      label: manager.t('settings'),
+                    ),
+                  ],
+                ),
               ),
-              NavigationDestination(
-                icon: const Icon(Icons.language),
-                label: manager.t('browser'),
-              ),
-              NavigationDestination(
-                icon: const Icon(Icons.settings),
-                label: manager.t('settings'),
-              ),
-            ],
+            ),
           ),
         );
       },
