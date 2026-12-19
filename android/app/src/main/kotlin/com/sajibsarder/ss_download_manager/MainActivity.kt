@@ -34,13 +34,23 @@ import java.net.URL
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.BufferedInputStream
 import java.io.File
-import java.io.RandomAccessFile
+import java.io.FileInputStream
 import java.nio.ByteBuffer
 
 class MainActivity : FlutterActivity() {
     private var sharedText: String? = null
     private var channel: MethodChannel? = null
+    private var systemChannel: MethodChannel? = null
+
+    companion object {
+        // Headroom so B-frame PTS (which step back by the reorder
+        // delay, a few frames) stay >= 0 after the origin shift,
+        // applied to BOTH tracks so A/V sync is unchanged. Mirrored
+        // as muxPtsShiftUs in lib/main.dart.
+        const val MUX_PTS_SHIFT_US = 250_000L
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -55,8 +65,9 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ssdm/system")
-            .setMethodCallHandler { call, result ->
+        systemChannel =
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ssdm/system")
+        systemChannel?.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "openExternal" -> {
                         val url = call.argument<String>("url")
@@ -120,6 +131,7 @@ class MainActivity : FlutterActivity() {
                         result.success(freeSpaceBytes(path))
                     }
                     "muxMp4" -> {
+                        val muxId = call.argument<String>("id")
                         val video = call.argument<String>("video")
                         val audio = call.argument<String>("audio")
                         val output = call.argument<String>("output")
@@ -138,7 +150,17 @@ class MainActivity : FlutterActivity() {
                             // off the UI thread, answer back on it.
                             Thread {
                                 val outcome: Map<String, Any?> = try {
-                                    muxMp4(video, audio, output)
+                                    muxMp4(video, audio, output) { percent ->
+                                        runOnUiThread {
+                                            systemChannel?.invokeMethod(
+                                                "muxProgress",
+                                                mapOf(
+                                                    "id" to muxId,
+                                                    "percent" to percent
+                                                )
+                                            )
+                                        }
+                                    }
                                 } catch (e: Exception) {
                                     try {
                                         File(output).delete()
@@ -225,14 +247,26 @@ class MainActivity : FlutterActivity() {
     private class MuxTrackState(
         var originUs: Long?,
         val stepUs: Long,
-        val expectedSpan: Boolean = false
+        val expectedSpan: Boolean = false,
+        // Video: samples arrive in decode order and B-frame PTS steps
+        // backwards a few frames after each P/I frame. Those deltas
+        // must survive exactly (MediaMuxer supports B-frames since
+        // Android Nougat / API 24, our minSdk); clamping to lastUs+1
+        // bunched every B-frame onto the P-frame timestamp and the
+        // picture advanced in GOP bursts — perceived as low FPS /
+        // stutter. Audio keeps the monotonic clamp (duplicate/missing
+        // PTS from raw-ADTS extractors).
+        var preservePts: Boolean = false
     ) {
         var lastUs = -1L
         var lastRawUs = -1L
         var firstWrittenUs = -1L
         var lastWrittenUs = -1L
+        var minWrittenUs = -1L
+        var maxWrittenUs = -1L
         var samples = 0
         var rebases = 0
+        var ptsFallback = false
 
         /** Normalized presentation time for a raw extractor timestamp. */
         fun normalized(rawUs: Long): Long {
@@ -240,21 +274,28 @@ class MainActivity : FlutterActivity() {
             if (samples > 0 && lastRawUs >= 0L) {
                 val deltaRaw = rawUs - lastRawUs
                 if (deltaRaw < -1_000_000L || deltaRaw > 10_000_000L) {
-                    val rebased = rawUs - (lastUs + stepUs)
+                    val continueUs =
+                        if (preservePts) maxWrittenUs else lastUs
+                    val rebased = rawUs - (continueUs + stepUs)
                     if (originUs != rebased) {
                         originUs = rebased
                         rebases++
                     }
                 }
             }
-            val origin = originUs ?: rawUs.also { originUs = it }
+            val origin = originUs ?: (rawUs - MUX_PTS_SHIFT_US)
+                .also { originUs = it }
             var timeUs = maxOf(0L, rawUs - origin)
-            if (timeUs <= lastUs) timeUs = lastUs + stepUs
+            if (!preservePts && timeUs <= lastUs) timeUs = lastUs + stepUs
             return timeUs
         }
 
         fun record(timeUs: Long, rawUs: Long) {
             if (firstWrittenUs < 0L) firstWrittenUs = timeUs
+            if (minWrittenUs < 0L || timeUs < minWrittenUs) {
+                minWrittenUs = timeUs
+            }
+            if (timeUs > maxWrittenUs) maxWrittenUs = timeUs
             lastWrittenUs = timeUs
             lastUs = timeUs
             if (rawUs >= 0L) lastRawUs = rawUs
@@ -264,7 +305,11 @@ class MainActivity : FlutterActivity() {
         val spanUs: Long
             get() {
                 if (firstWrittenUs < 0L) return 0L
-                val written = maxOf(0L, lastWrittenUs - firstWrittenUs)
+                val written = if (minWrittenUs >= 0L) {
+                    maxOf(0L, maxWrittenUs - minWrittenUs)
+                } else {
+                    0L
+                }
                 // Audio span from sample count as a floor: N AAC frames
                 // are (N-1) frame durations of audio even if extractor
                 // timestamps were missing/duplicated.
@@ -289,9 +334,16 @@ class MainActivity : FlutterActivity() {
      * re-download the audio. Timestamps are synthesized by the caller
      * (one AAC frame duration per frame), which is exact for ADTS.
      */
-    private class AdtsAudioReader(path: String) {
-        private val raf = RandomAccessFile(path, "r")
-        private val fileLength = raf.length()
+    private class AdtsAudioReader(private val path: String) {
+        // Buffered sequential scan (v1.4.9 merge speed): the old reader
+        // did a seek + two reads + a fresh ByteArray for every AAC
+        // frame (~340k frames for a 2 h movie). This one streams the
+        // part through a 1 MB window and parses frames in place by
+        // their declared lengths, so syscalls drop by orders of
+        // magnitude and the only per-frame allocation is the payload
+        // copy the muxer needs anyway.
+        private var input: BufferedInputStream? = null
+        private val fileLength = File(path).length()
         var sampleRate = 0
             private set
         var channels = 0
@@ -301,20 +353,63 @@ class MainActivity : FlutterActivity() {
         private var pending: ByteArray? = null
         private var scanned = false
 
+        // Sliding window over the file; [windowStart] is the absolute
+        // offset of window[0], [pos] the parse cursor inside it.
+        private var window = ByteArray(1024 * 1024)
+        private var windowStart = 0L
+        private var windowLen = 0
+        private var pos = 0
+        private var eof = false
+
+        /** Absolute offset of the parse cursor (merge progress). */
+        val bytesConsumed: Long get() = windowStart + pos
+
+        private fun open() {
+            if (input == null) {
+                input = BufferedInputStream(FileInputStream(path), 256 * 1024)
+            }
+        }
+
+        /** Ensure at least [need] bytes are in the window from [pos],
+         *  compacting/refilling as required. Returns bytes available. */
+        private fun ensure(need: Int): Int {
+            if (windowLen - pos >= need) return windowLen - pos
+            if (need > window.size) {
+                val bigger = ByteArray(need)
+                System.arraycopy(window, pos, bigger, 0, windowLen - pos)
+                window = bigger
+                windowLen -= pos
+                windowStart += pos
+                pos = 0
+            } else if (pos > 0) {
+                System.arraycopy(window, pos, window, 0, windowLen - pos)
+                windowLen -= pos
+                windowStart += pos
+                pos = 0
+            }
+            open()
+            while (windowLen < need && !eof) {
+                val read = input!!.read(window, windowLen, window.size - windowLen)
+                if (read < 0) {
+                    eof = true
+                } else {
+                    windowLen += read
+                }
+            }
+            return windowLen - pos
+        }
+
         /** True when the part is ADTS/ID3 audio (not TS, not MP4/M4A). */
         fun probe(): Boolean {
             if (fileLength < 7) return false
-            val head = ByteArray(12)
-            raf.seek(0)
-            val read = raf.read(head)
-            if (read < 7) return false
-            if (head[0] == 0x47.toByte()) return false // MPEG-TS sync
-            if (read >= 8 && head[4] == 'f'.code.toByte() &&
-                head[5] == 't'.code.toByte() && head[6] == 'y'.code.toByte()
+            if (ensure(12) < 7) return false
+            if (window[pos] == 0x47.toByte()) return false // MPEG-TS sync
+            if (windowLen - pos >= 8 && window[pos + 4] == 'f'.code.toByte() &&
+                window[pos + 5] == 't'.code.toByte() &&
+                window[pos + 6] == 'y'.code.toByte()
             ) {
                 return false // MP4/M4A: extractor path
             }
-            raf.seek(0)
             pending = readNextFrame()
             scanned = true
             return pending != null
@@ -332,80 +427,89 @@ class MainActivity : FlutterActivity() {
 
         fun close() {
             try {
-                raf.close()
+                input?.close()
             } catch (_: Exception) {
             }
+            input = null
         }
 
         private fun readNextFrame(): ByteArray? {
             var resyncBudget = 1_000_000L
-            while (raf.filePointer < fileLength) {
-                val pos = raf.filePointer
-                val header = ByteArray(9)
-                val read = raf.read(header)
-                if (read < 7) return null
+            while (true) {
+                val available = ensure(10)
+                if (available < 7) return null
                 // ID3v2 tag: skip header + syncsafe size (+ footer).
-                if (header[0] == 'I'.code.toByte() &&
-                    header[1] == 'D'.code.toByte() &&
-                    header[2] == '3'.code.toByte() && read >= 10 - 1
+                if (available >= 10 &&
+                    window[pos] == 'I'.code.toByte() &&
+                    window[pos + 1] == 'D'.code.toByte() &&
+                    window[pos + 2] == '3'.code.toByte()
                 ) {
-                    // Need the full 10-byte header for the size.
-                    raf.seek(pos)
-                    val full = ByteArray(10)
-                    if (raf.read(full) < 10) return null
-                    if ((full[6].toInt() or full[7].toInt() or
-                            full[8].toInt() or full[9].toInt()) and 0x80 != 0
+                    if ((window[pos + 6].toInt() or window[pos + 7].toInt() or
+                            window[pos + 8].toInt() or window[pos + 9].toInt())
+                        and 0x80 != 0
                     ) {
                         // Not a valid syncsafe size: resync below.
-                        raf.seek(pos + 1)
+                        pos++
                         if (--resyncBudget < 0) return null
                         continue
                     }
-                    val size = ((full[6].toInt() and 0x7F) shl 21) or
-                        ((full[7].toInt() and 0x7F) shl 14) or
-                        ((full[8].toInt() and 0x7F) shl 7) or
-                        (full[9].toInt() and 0x7F)
-                    val footer = if (full[5].toInt() and 0x10 != 0) 10 else 0
-                    raf.seek(pos + 10 + size + footer)
+                    val size = ((window[pos + 6].toInt() and 0x7F) shl 21) or
+                        ((window[pos + 7].toInt() and 0x7F) shl 14) or
+                        ((window[pos + 8].toInt() and 0x7F) shl 7) or
+                        (window[pos + 9].toInt() and 0x7F)
+                    val footer =
+                        if (window[pos + 5].toInt() and 0x10 != 0) 10 else 0
+                    var skip = 10 + size + footer
+                    while (skip > 0) {
+                        val available = ensure(minOf(skip, window.size))
+                        if (available <= 0) return null
+                        val step = minOf(skip, available)
+                        pos += step
+                        skip -= step
+                    }
                     continue
                 }
-                val b0 = header[0].toInt() and 0xFF
-                val b1 = header[1].toInt() and 0xFF
-                val sfIndex = (header[2].toInt() shr 2) and 0x0F
-                val channelConfig = ((header[2].toInt() and 0x01) shl 2) or
-                    ((header[3].toInt() shr 6) and 0x03)
-                val frameLength = (((header[3].toInt() and 0x03) shl 11) or
-                    ((header[4].toInt() and 0xFF) shl 3) or
-                    ((header[5].toInt() shr 5) and 0x07))
+                val b0 = window[pos].toInt() and 0xFF
+                val b1 = window[pos + 1].toInt() and 0xFF
+                val sfIndex = (window[pos + 2].toInt() shr 2) and 0x0F
+                val channelConfig = ((window[pos + 2].toInt() and 0x01) shl 2) or
+                    ((window[pos + 3].toInt() shr 6) and 0x03)
+                val frameLength = (((window[pos + 3].toInt() and 0x03) shl 11) or
+                    ((window[pos + 4].toInt() and 0xFF) shl 3) or
+                    ((window[pos + 5].toInt() shr 5) and 0x07))
                 val headerSize = if (b1 and 0x01 == 1) 7 else 9
                 if (b0 != 0xFF || (b1 and 0xF6) != 0xF0 ||
                     sfIndex >= AAC_SAMPLE_RATES.size ||
                     frameLength <= headerSize ||
-                    pos + frameLength > fileLength
+                    windowStart + pos + frameLength > fileLength
                 ) {
                     // Garbage / false sync: advance one byte and resync.
-                    raf.seek(pos + 1)
+                    pos++
                     if (--resyncBudget < 0) return null
                     continue
                 }
+                if (ensure(frameLength) < frameLength) return null
                 if (sampleRate == 0) {
                     sampleRate = AAC_SAMPLE_RATES[sfIndex]
                     channels = if (channelConfig in 1..7) channelConfig else 2
-                    profile = ((header[2].toInt() shr 6) and 0x03) + 1
+                    profile = ((window[pos + 2].toInt() shr 6) and 0x03) + 1
                 }
                 val payload = ByteArray(frameLength - headerSize)
-                raf.seek(pos + headerSize)
-                raf.readFully(payload)
+                System.arraycopy(
+                    window, pos + headerSize, payload, 0, payload.size
+                )
+                pos += frameLength
                 return payload
             }
-            return null
         }
     }
+
 
     private fun muxMp4(
         videoPath: String,
         audioPath: String,
-        outputPath: String
+        outputPath: String,
+        onProgress: ((Int) -> Unit)? = null
     ): Map<String, Any?> {
         val videoExtractor = MediaExtractor()
         val audioExtractor = MediaExtractor()
@@ -459,7 +563,22 @@ class MainActivity : FlutterActivity() {
             }
             audioSampleRate = audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             audioChannels = audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            videoState = MuxTrackState(null, stepUs = 1L)
+            val videoFps = if (
+                videoFormat.containsKey(MediaFormat.KEY_FRAME_RATE)
+            ) {
+                try {
+                    videoFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
+                } catch (_: Exception) {
+                    0
+                }
+            } else {
+                0
+            }
+            videoState = MuxTrackState(
+                null,
+                stepUs = if (videoFps > 0) 1_000_000L / videoFps else 33_333L,
+                preservePts = true
+            )
             audioState = MuxTrackState(
                 null,
                 stepUs = if (audioSampleRate > 0) {
@@ -477,15 +596,21 @@ class MainActivity : FlutterActivity() {
             if (adtsReader == null && firstVideo >= 0L && firstAudio >= 0L &&
                 kotlin.math.abs(firstVideo - firstAudio) <= 2_000_000L
             ) {
-                val origin = minOf(firstVideo, firstAudio)
+                val origin = minOf(firstVideo, firstAudio) - MUX_PTS_SHIFT_US
                 videoState.originUs = origin
                 audioState.originUs = origin
             } else {
                 // Different clocks (or unknown first PTS): align each
                 // track to its own start; null origin is set lazily from
-                // the first real sample timestamp.
-                if (firstVideo >= 0L) videoState.originUs = firstVideo
-                if (firstAudio >= 0L) audioState.originUs = firstAudio
+                // the first real sample timestamp. Both origins carry
+                // the same B-frame headroom shift, so sync is unchanged
+                // and no B-frame PTS clamps at 0.
+                if (firstVideo >= 0L) {
+                    videoState.originUs = firstVideo - MUX_PTS_SHIFT_US
+                }
+                if (firstAudio >= 0L) {
+                    audioState.originUs = firstAudio - MUX_PTS_SHIFT_US
+                }
             }
 
             muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -507,6 +632,50 @@ class MainActivity : FlutterActivity() {
 
             var videoDone = false
             var audioDone = false
+            // Merge progress: video written-span vs container duration
+            // (90%) + audio consumed (10%), reported on percent change
+            // so a big-file merge shows movement instead of looking
+            // stuck. Checked every 512 samples to keep overhead nil.
+            val audioPartBytes = File(audioPath).length()
+            val videoDurationUs = if (
+                videoFormat.containsKey(MediaFormat.KEY_DURATION)
+            ) {
+                try {
+                    videoFormat.getLong(MediaFormat.KEY_DURATION)
+                } catch (_: Exception) {
+                    0L
+                }
+            } else {
+                0L
+            }
+            var lastProgressPercent = -1
+            var samplesSinceProgress = 0
+            fun reportProgress() {
+                if (onProgress == null) return
+                if (++samplesSinceProgress < 512) return
+                samplesSinceProgress = 0
+                val videoFraction = if (videoDurationUs > 0) {
+                    (videoState.maxWrittenUs.toDouble() / videoDurationUs)
+                        .coerceIn(0.0, 1.0)
+                } else {
+                    0.0
+                }
+                val audioFraction = if (adtsReader != null) {
+                    (adtsReader.bytesConsumed.toDouble() /
+                        maxOf(1L, audioPartBytes)).coerceIn(0.0, 1.0)
+                } else if (videoDurationUs > 0) {
+                    (audioState.maxWrittenUs.toDouble() / videoDurationUs)
+                        .coerceIn(0.0, 1.0)
+                } else {
+                    videoFraction
+                }
+                val percent = ((videoFraction * 0.9 + audioFraction * 0.1) *
+                    100).toInt().coerceIn(0, 99)
+                if (percent != lastProgressPercent) {
+                    lastProgressPercent = percent
+                    onProgress(percent)
+                }
+            }
             var nextAdtsFrame: ByteArray? = null
             while (!videoDone || !audioDone) {
                 // EOS is sampleSize < 0, NOT sampleTime < 0: an extractor
@@ -523,7 +692,7 @@ class MainActivity : FlutterActivity() {
                     }
                     audioAvail = nextAdtsFrame != null
                     audioTime = if (audioAvail) {
-                        audioState.samples * audioState.stepUs
+                        MUX_PTS_SHIFT_US + audioState.samples * audioState.stepUs
                     } else {
                         Long.MAX_VALUE
                     }
@@ -592,16 +761,18 @@ class MainActivity : FlutterActivity() {
                 } else {
                     break
                 }
+                reportProgress()
             }
+            onProgress?.invoke(100)
             require(videoState.samples > 0) { "No video samples muxed" }
             require(audioState.samples > 0) { "No audio samples muxed" }
             require(
                 kotlin.math.abs(
-                    audioState.firstWrittenUs - videoState.firstWrittenUs
+                    audioState.minWrittenUs - videoState.minWrittenUs
                 ) <= 2_000_000L
             ) {
-                "Audio starts at ${audioState.firstWrittenUs}us, video at " +
-                    "${videoState.firstWrittenUs}us"
+                "Audio starts at ${audioState.minWrittenUs}us, video at " +
+                    "${videoState.minWrittenUs}us"
             }
             require(
                 videoState.spanUs <= 10_000_000L ||
@@ -693,11 +864,12 @@ class MainActivity : FlutterActivity() {
             "hasAudioTrack" to hasAudioTrack,
             "videoDurationUs" to videoState.spanUs,
             "audioDurationUs" to audioState.spanUs,
-            "firstVideoUs" to videoState.firstWrittenUs,
-            "firstAudioUs" to audioState.firstWrittenUs,
+            "firstVideoUs" to videoState.minWrittenUs,
+            "firstAudioUs" to audioState.minWrittenUs,
             "audioSampleRate" to audioSampleRate,
             "audioChannels" to audioChannels,
             "adtsStripped" to adtsStripped,
+            "videoPtsFallback" to videoState.ptsFallback,
             "error" to null
         )
     }
@@ -923,8 +1095,23 @@ class MainActivity : FlutterActivity() {
             info.presentationTimeUs = baseTimeUs
             info.flags = flags
             buffer.position(0)
-            muxer.writeSampleData(muxTrack, buffer, info)
-            state.record(baseTimeUs, rawTimeUs)
+            var writtenUs = baseTimeUs
+            try {
+                muxer.writeSampleData(muxTrack, buffer, info)
+            } catch (e: IllegalArgumentException) {
+                // A muxer that rejects B-frame (non-monotonic) PTS:
+                // fall back to monotonic timestamps for the rest of
+                // the track rather than failing the whole merge. The
+                // result map flags it so a screenshot can show it.
+                if (!state.preservePts) throw e
+                state.preservePts = false
+                state.ptsFallback = true
+                writtenUs = maxOf(baseTimeUs, state.lastUs + state.stepUs)
+                info.presentationTimeUs = writtenUs
+                buffer.position(0)
+                muxer.writeSampleData(muxTrack, buffer, info)
+            }
+            state.record(writtenUs, rawTimeUs)
         } else {
             val frameDurationUs = 1024L * 1_000_000L / audioSampleRate
             frames.forEachIndexed { index, (offset, headerSize, frameLength) ->
