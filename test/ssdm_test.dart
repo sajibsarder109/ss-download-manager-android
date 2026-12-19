@@ -579,9 +579,16 @@ https://gv.example/seg2.ts
         'videoSamples': 100,
         'audioSamples': 200,
         'hasAudioTrack': true,
+        'videoDurationUs': 7200000000,
+        'audioDurationUs': 7199000000,
+        'firstVideoUs': 0,
+        'firstAudioUs': 21000,
+        'audioSampleRate': 48000,
+        'audioChannels': 2,
         'error': null,
       });
       expect(ok.hasAudio, isTrue);
+      expect(ok.audioDiag, 'audio 200 samples/7199s 48000Hz');
       final silent = parseMuxResult({
         'success': true,
         'videoSamples': 100,
@@ -590,10 +597,128 @@ https://gv.example/seg2.ts
         'error': 'Muxed file has no audio track',
       });
       expect(silent.hasAudio, isFalse);
+      // v1.4.6 silent movie: track + samples present, but no span/offset
+      // proof — must not verify.
+      final unproven = parseMuxResult({
+        'success': true,
+        'videoSamples': 100,
+        'audioSamples': 200,
+        'hasAudioTrack': true,
+        'error': null,
+      });
+      expect(unproven.hasAudio, isFalse);
+      // Audio parked an hour after video start: silent whole movie.
+      final lateAudio = parseMuxResult({
+        'success': true,
+        'videoSamples': 100,
+        'audioSamples': 200,
+        'hasAudioTrack': true,
+        'videoDurationUs': 7200000000,
+        'audioDurationUs': 7199000000,
+        'firstVideoUs': 0,
+        'firstAudioUs': 3600000000,
+        'error': null,
+      });
+      expect(lateAudio.hasAudio, isFalse);
+      // Audio span far shorter than video: truncated/silent tail.
+      final shortAudio = parseMuxResult({
+        'success': true,
+        'videoSamples': 100,
+        'audioSamples': 200,
+        'hasAudioTrack': true,
+        'videoDurationUs': 7200000000,
+        'audioDurationUs': 60000000,
+        'firstVideoUs': 0,
+        'firstAudioUs': 0,
+        'error': null,
+      });
+      expect(shortAudio.hasAudio, isFalse);
       expect(parseMuxResult(true).hasAudio, isFalse); // unverified legacy
       expect(parseMuxResult(null).success, isFalse);
       expect(muxFailureMessage('boom'), contains('resume'));
       expect(muxFailureMessage(null), contains('অডিও'));
+    });
+    test('aacAudioSpecificConfig known values', () {
+      // AAC LC stereo: 48 kHz -> 0x1190, 44.1 kHz -> 0x1210.
+      expect(
+        aacAudioSpecificConfig(sampleRate: 48000, channels: 2),
+        [0x11, 0x90],
+      );
+      expect(
+        aacAudioSpecificConfig(sampleRate: 44100, channels: 2),
+        [0x12, 0x10],
+      );
+      expect(
+        aacAudioSpecificConfig(sampleRate: 22050, channels: 1),
+        [0x13, 0x88],
+      );
+      expect(aacAudioSpecificConfig(sampleRate: 12345, channels: 2), isNull);
+      expect(aacAudioSpecificConfig(sampleRate: 48000, channels: 0), isNull);
+    });
+    test('adtsFrameChain exact-cover only', () {
+      List<int> adtsFrame(int payload, {bool crc = false}) {
+        final headerSize = crc ? 9 : 7;
+        final frameLength = headerSize + payload;
+        // 44.1 kHz (index 4), stereo, AAC LC; protection_absent = !crc.
+        return [
+          0xFF,
+          crc ? 0xF0 : 0xF1,
+          0x50, // profile LC (01), sf index 0100, private 0, chan hi 0
+          0x80 | ((frameLength >> 11) & 0x03), // chan lo 10 + len hi
+          (frameLength >> 3) & 0xFF,
+          ((frameLength & 0x07) << 5) | 0x1F,
+          0xFC,
+          if (crc) ...[0x00, 0x00],
+          ...List.filled(payload, 0xAB),
+        ];
+      }
+
+      final single = adtsFrame(100);
+      expect(adtsFrameChain(single), [
+        (offset: 0, headerSize: 7, frameLength: 107),
+      ]);
+      final chain = [...adtsFrame(50), ...adtsFrame(30, crc: true)];
+      expect(adtsFrameChain(chain), [
+        (offset: 0, headerSize: 7, frameLength: 57),
+        (offset: 57, headerSize: 9, frameLength: 39),
+      ]);
+      // Raw AAC payload / truncated / trailing garbage: not ADTS.
+      expect(adtsFrameChain(List.filled(100, 0xAB)), isNull);
+      expect(adtsFrameChain(single.sublist(0, 50)), isNull);
+      expect(adtsFrameChain([...single, 0x00]), isNull);
+      expect(adtsFrameChain(const []), isNull);
+    });
+    test('muxTimestampOrigins aligns differing rendition clocks', () {
+      // Same clock within 2 s: common origin preserves sync.
+      final same = muxTimestampOrigins(
+        firstVideoUs: 10033333,
+        firstAudioUs: 10012000,
+      );
+      expect(same.alignedPerTrack, isFalse);
+      expect(same.videoOriginUs, 10012000);
+      expect(same.audioOriginUs, 10012000);
+      // Video TS at 10.03 s, raw-ADTS audio at 0: per-track alignment,
+      // both start at 0 instead of video parked 10 s late.
+      final adts = muxTimestampOrigins(
+        firstVideoUs: 10033333,
+        firstAudioUs: 0,
+      );
+      expect(adts.alignedPerTrack, isTrue);
+      expect(adts.videoOriginUs, 10033333);
+      expect(adts.audioOriginUs, 0);
+      // Audio clock an hour ahead: per-track, audio starts at 0, not
+      // 3600 s into the movie (the silent-whole-movie case).
+      final late = muxTimestampOrigins(
+        firstVideoUs: 10033333,
+        firstAudioUs: 3610033333,
+      );
+      expect(late.alignedPerTrack, isTrue);
+      expect(late.audioOriginUs, 3610033333);
+      // Unknown first PTS (-1): per-track, origin 0 until first sample.
+      final unknown = muxTimestampOrigins(firstVideoUs: -1, firstAudioUs: -1);
+      expect(unknown.alignedPerTrack, isTrue);
+      expect(unknown.videoOriginUs, 0);
+      expect(unknown.audioOriginUs, 0);
     });
     test('hlsCountersNeedReset only when counters claim done over empty', () {
       expect(hlsCountersNeedReset(doneCount: 10, onDiskBytes: 0), isTrue);
