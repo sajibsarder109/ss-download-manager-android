@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -671,5 +672,129 @@ https://gv.example/seg2.ts
     final one = <int>[];
     await runHlsWorkers(const [3, 4], 1, (i) async => one.add(i));
     expect(one, [3, 4]);
+  });
+
+  group('diagnostics (v1.4.5)', () {
+    test('formatDiagnostic names stream, stage, cause, counts, source', () {
+      expect(
+        formatDiagnostic(
+          streamType: 'HLS',
+          stage: 'playlist-video',
+          detail: 'HTTP 403',
+          retries: 2,
+          refreshes: 1,
+          source: 'IOS',
+        ),
+        'HLS • playlist-video • HTTP 403 • retry 2 • refresh 1 • src IOS',
+      );
+      expect(
+        formatDiagnostic(streamType: 'plain', stage: 'probe'),
+        'plain • probe',
+      );
+    });
+    test('streamTypeLabel distinguishes HLS, adaptive and plain', () {
+      expect(
+        streamTypeLabel(isHls: true, hasAudio: true, url: 'https://x/y'),
+        'HLS',
+      );
+      expect(
+        streamTypeLabel(
+          isHls: false,
+          hasAudio: true,
+          url: 'https://example.com/v.mp4',
+        ),
+        'adaptive',
+      );
+      expect(
+        streamTypeLabel(
+          isHls: false,
+          hasAudio: false,
+          url: 'https://rr1---sn.googlevideo.com/videoplayback?x=1',
+        ),
+        'adaptive',
+      );
+      expect(
+        streamTypeLabel(
+          isHls: false,
+          hasAudio: false,
+          url: 'https://example.com/file.zip',
+        ),
+        'plain',
+      );
+    });
+    test('diagDetailForError is short and strips signed URLs', () {
+      expect(
+        diagDetailForError(const HttpException('HTTP 403')),
+        'HTTP 403',
+      );
+      expect(
+        diagDetailForError(
+          VideoExtractException(
+            'failed https://rr1.googlevideo.com/videoplayback?sig=secret',
+          ),
+        ),
+        isNot(contains('secret')),
+      );
+      expect(diagDetailForError(TimeoutException('x')), 'timeout');
+    });
+    test('stall error surfaces real cause, login only optional', () {
+      expect(stallErrorMessage(detail: null, loggedIn: false),
+          contains('30 seconds'));
+      final http = stallErrorMessage(detail: 'HTTP 403', loggedIn: false);
+      expect(http, contains('HTTP 403'));
+      expect(http, isNot(contains('No data received')));
+      final wall = stallErrorMessage(
+        detail: 'LOGIN_REQUIRED',
+        loggedIn: false,
+      );
+      expect(wall, contains('bot wall without login'));
+      expect(wall, contains('not required'));
+      final stale = stallErrorMessage(
+        detail: 'Sign in to confirm you are not a bot',
+        loggedIn: true,
+      );
+      expect(stale, contains('optional'));
+    });
+    test('login wall detection and hint wording', () {
+      expect(isLoginWallText('LOGIN_REQUIRED'), isTrue);
+      expect(isLoginWallText('Sign in to confirm you’re not a bot'), isTrue);
+      expect(isLoginWallText('HTTP 403'), isFalse);
+      expect(isLoginWallText(null), isFalse);
+      expect(loginWallHint(loggedIn: false), contains('not required'));
+      expect(loginWallHint(loggedIn: true), contains('optional'));
+    });
+    test('urlIsStale: unknown age and old URLs refresh first', () {
+      const now = 100000000;
+      expect(urlIsStale(fetchedAtMs: 0, nowMs: now), isTrue);
+      expect(urlIsStale(fetchedAtMs: now - 1000, nowMs: now), isFalse);
+      expect(
+        urlIsStale(fetchedAtMs: now - 2 * 3600 * 1000, nowMs: now),
+        isTrue,
+      );
+    });
+    test('diagnostic fields persist and line renders from item', () {
+      final item = DownloadItem(
+        id: 'd',
+        url: 'https://manifest.googlevideo.com/api/manifest/hls/x',
+        fileName: 'v.mp4',
+        createdAt: 0,
+        isHls: true,
+        audioUrl: 'https://manifest.googlevideo.com/audio',
+        diagStage: 'playlist-video',
+        diagDetail: 'HTTP 403',
+        diagRetries: 2,
+        diagRefreshes: 1,
+        extractorSource: 'IOS',
+        urlFetchedAt: 12345,
+      );
+      expect(
+        item.diagnosticLine,
+        'HLS • playlist-video • HTTP 403 • retry 2 • refresh 1 • src IOS',
+      );
+      final round = DownloadItem.fromJson(item.toJson());
+      expect(round.diagnosticLine, item.diagnosticLine);
+      expect(round.urlFetchedAt, 12345);
+      expect(round.extractorSource, 'IOS');
+    });
   });
 }
