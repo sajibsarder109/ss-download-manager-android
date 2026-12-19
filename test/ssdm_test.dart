@@ -901,15 +901,85 @@ media.mp4
     });
   });
 
-  test('HLS sequential by default, parallel only when enabled', () {
-    // v1.4.4: parallel segment workers stalled downloads at 0 B on the
-    // user's network; sequential must ignore the connections setting.
-    expect(hlsWorkerCount(parallelEnabled: false, connections: 6), 1);
-    expect(hlsWorkerCount(parallelEnabled: false, connections: 16), 1);
-    expect(hlsWorkerCount(parallelEnabled: true, connections: 6), 6);
-    expect(hlsWorkerCount(parallelEnabled: true, connections: 16), 6);
+  test('HLS parallel by default, total concurrency capped across streams',
+      () {
+    // v1.5.0: user asked for maximum speed. Parallel is the default
+    // but the TOTAL across video+audio is capped, and a stalled or
+    // refused parallel stream falls back to sequential in the engine.
+    expect(hlsWorkerCount(parallelEnabled: false, connections: 6), 6);
+    expect(hlsWorkerCount(parallelEnabled: false, connections: 16), 6);
+    expect(hlsWorkerCount(parallelEnabled: false, connections: 4), 4);
+    expect(hlsWorkerCount(parallelEnabled: true, connections: 16), 8);
     expect(hlsWorkerCount(parallelEnabled: true, connections: 1), 1);
-    expect(hlsWorkerCount(parallelEnabled: true, connections: 0), 1);
+    expect(hlsWorkerCount(parallelEnabled: false, connections: 0), 1);
+    // Split across video+audio never exceeds the budget.
+    expect(
+      hlsWorkerSplit(
+        parallelEnabled: false,
+        connections: 4,
+        streamCount: 2,
+      ),
+      [2, 2],
+    );
+    expect(
+      hlsWorkerSplit(
+        parallelEnabled: false,
+        connections: 6,
+        streamCount: 2,
+      ),
+      [3, 3],
+    );
+    expect(
+      hlsWorkerSplit(
+        parallelEnabled: false,
+        connections: 16,
+        streamCount: 2,
+      ),
+      [3, 3],
+    );
+    expect(
+      hlsWorkerSplit(
+        parallelEnabled: true,
+        connections: 16,
+        streamCount: 2,
+      ),
+      [4, 4],
+    );
+    expect(
+      hlsWorkerSplit(
+        parallelEnabled: false,
+        connections: 1,
+        streamCount: 2,
+      ),
+      [1, 1],
+    );
+    expect(
+      hlsWorkerSplit(
+        parallelEnabled: false,
+        connections: 4,
+        streamCount: 1,
+      ),
+      [4],
+    );
+  });
+
+  test('parseMuxResult fastMux flag shows in audio diagnostic', () {
+    final r = parseMuxResult({
+      'success': true,
+      'videoSamples': 5300,
+      'audioSamples': 9144,
+      'hasAudioTrack': true,
+      'videoDurationUs': 212000000,
+      'audioDurationUs': 212000000,
+      'firstVideoUs': 250000,
+      'firstAudioUs': 250000,
+      'audioSampleRate': 44100,
+      'fastMux': true,
+    });
+    expect(r.fastMux, isTrue);
+    expect(r.hasAudio, isTrue);
+    expect(r.audioDiag, contains('video 25fps'));
+    expect(r.audioDiag, contains('fast'));
   });
 
   test('initial total falls back to estimate, never bare unknown', () {
