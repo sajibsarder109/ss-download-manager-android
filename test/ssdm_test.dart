@@ -353,6 +353,37 @@ https://gv.example/seg2.ts
         'https://gv.example/seg2.ts',
       ]);
       expect(parsed.durationSeconds, closeTo(12.5, 0.001));
+      expect(parsed.ranges, [null, null, null]);
+    });
+    test('parseHlsSegments EXT-X-MAP init + EXT-X-BYTERANGE', () {
+      const playlist = '''
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI="init.mp4",BYTERANGE="800@0"
+#EXTINF:3.0,
+#EXT-X-BYTERANGE:1000@800
+media.mp4
+#EXTINF:3.0,
+#EXT-X-BYTERANGE:1000
+media.mp4
+#EXT-X-ENDLIST
+''';
+      final parsed = parseHlsSegments(
+        playlist,
+        baseUrl: 'https://gv.example/plist/index.m3u8',
+      );
+      // Init segment included first, in sequence; ranges exact.
+      expect(parsed.urls, [
+        'https://gv.example/plist/init.mp4',
+        'https://gv.example/plist/media.mp4',
+        'https://gv.example/plist/media.mp4',
+      ]);
+      expect(parsed.ranges, [
+        'bytes=0-799',
+        'bytes=800-1799',
+        'bytes=1800-2799',
+      ]);
+      expect(parsed.durationSeconds, closeTo(6.0, 0.001));
     });
     test('decodeTextBody: gzipped playlist bytes decode + parse', () {
       const playlist = '#EXTM3U\n#EXTINF:5.0,\nhttps://gv.example/a0.ts\n'
@@ -637,6 +668,41 @@ https://gv.example/seg2.ts
       expect(parseMuxResult(null).success, isFalse);
       expect(muxFailureMessage('boom'), contains('resume'));
       expect(muxFailureMessage(null), contains('অডিও'));
+      // Detail FIRST: the exact numbers must survive tile truncation
+      // (v1.4.7 screenshot showed only the bilingual base text).
+      final msg = muxFailureMessage(
+        'Audio too short: 3s vs video 212s (133 audio samples)',
+      );
+      expect(msg, startsWith('Audio too short: 3s vs video 212s'));
+      expect(msg, contains('resume'));
+      // PlatformException wrapper from the method channel is stripped.
+      expect(
+        cleanMuxDetail(
+          'PlatformException(error, Audio too short: 3s vs video 212s, null, null)',
+        ),
+        'Audio too short: 3s vs video 212s',
+      );
+      expect(cleanMuxDetail(null), '');
+      expect(
+        muxFailureMessage('boom', retrying: true),
+        startsWith('boom — Audio merge failed, re-downloading'),
+      );
+    });
+    test('id3v2TagLength strips per-segment ID3 tags', () {
+      // ID3v2.4 header, syncsafe size 20, no footer.
+      final tag = [0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 20];
+      expect(id3v2TagLength(tag), 30);
+      // Footer flag adds 10.
+      expect(id3v2TagLength([0x49, 0x44, 0x33, 4, 0, 0x10, 0, 0, 1, 0]), 148);
+      // TS sync byte / ADTS sync / short head: no tag.
+      expect(id3v2TagLength([0x47, 0x40, 0x11, 0x10, 0, 0, 0, 0, 0, 0]), 0);
+      expect(id3v2TagLength([0xFF, 0xF1, 0x50, 0x80, 0, 0, 0, 0, 0, 0]), 0);
+      expect(id3v2TagLength([0x49, 0x44]), 0);
+      // Non-syncsafe size byte: not a valid tag.
+      expect(
+        id3v2TagLength([0x49, 0x44, 0x33, 4, 0, 0, 0x80, 0, 0, 0]),
+        0,
+      );
     });
     test('aacAudioSpecificConfig known values', () {
       // AAC LC stereo: 48 kHz -> 0x1190, 44.1 kHz -> 0x1210.
