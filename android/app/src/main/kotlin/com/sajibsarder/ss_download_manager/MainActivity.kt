@@ -35,6 +35,12 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.io.SequenceInputStream
+import java.util.Collections
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -134,6 +140,10 @@ class MainActivity : FlutterActivity() {
                         val muxId = call.argument<String>("id")
                         val video = call.argument<String>("video")
                         val audio = call.argument<String>("audio")
+                        val videoParts =
+                            call.argument<List<String>>("videoParts")
+                        val audioParts =
+                            call.argument<List<String>>("audioParts")
                         val output = call.argument<String>("output")
                         if (video == null || audio == null || output == null) {
                             result.success(
@@ -150,7 +160,11 @@ class MainActivity : FlutterActivity() {
                             // off the UI thread, answer back on it.
                             Thread {
                                 val outcome: Map<String, Any?> = try {
-                                    muxMp4(video, audio, output) { percent ->
+                                    muxMp4(
+                                        video, audio, output,
+                                        videoParts ?: listOf(video),
+                                        audioParts ?: listOf(audio)
+                                    ) { percent ->
                                         runOnUiThread {
                                             systemChannel?.invokeMethod(
                                                 "muxProgress",
@@ -182,6 +196,1114 @@ class MainActivity : FlutterActivity() {
                 }
             }
     }
+
+// FASTMUX-BEGIN
+/**
+ * Thrown when the fast muxer cannot prove it can handle these parts
+ * (non-TS video, non-H.264, non-ADTS audio, odd timestamps...). The
+ * caller deletes any partial output and falls back to the proven
+ * MediaExtractor -> MediaMuxer path. Verification failures (audio too
+ * short etc.) are NOT this exception: they must surface with their
+ * exact numbers instead of silently retrying through the slow path.
+ */
+private class FastMuxUnsupported(message: String) : Exception(message)
+
+private class IntVec {
+    var a = IntArray(1024)
+    var size = 0
+        private set
+
+    fun add(v: Int) {
+        if (size == a.size) a = a.copyOf(a.size * 2)
+        a[size++] = v
+    }
+}
+
+private class LongVec {
+    var a = LongArray(1024)
+    var size = 0
+        private set
+
+    fun add(v: Long) {
+        if (size == a.size) a = a.copyOf(a.size * 2)
+        a[size++] = v
+    }
+}
+
+/**
+ * Fast stream-copy MP4 muxer for the common SSDM case: H.264 video in
+ * MPEG-TS (HLS part) + raw ADTS AAC audio (separate HLS rendition).
+ *
+ * Why: MediaExtractor -> MediaMuxer costs a JNI call + native demux
+ * step for every one of the ~500k samples in a movie, which is the
+ * long "Merging audio…" pause users compare against SnapTube/Seal
+ * (ffmpeg stream copy). This muxer does one buffered sequential pass:
+ * TS packets are gathered into access units, Annex B is converted to
+ * AVCC length-prefixed samples, ADTS frames are written raw, samples
+ * are interleaved in ~1 s / 1 MB chunks into mdat, and the sample
+ * tables (stts/ctts/stss/stsc/stsz/stco) are built in memory and
+ * written as moov at the end (same layout ffmpeg produces without
+ * faststart; local players seek via the index).
+ *
+ * Correctness rules (any doubt -> [FastMuxUnsupported] -> fallback):
+ *  - 188-byte TS with PAT/PMT naming exactly one H.264 (0x1B) stream
+ *  - every video PES carries PTS (DTS optional), DTS strictly
+ *    increasing apart from segment-clock discontinuities, which are
+ *    rebased like the slow path; composition offset PTS-DTS in
+ *    [0, 2 s] and preserved exactly (B-frame deltas survive)
+ *  - SPS/PPS present and stable; AUD/SPS/PPS/filler NALs stripped,
+ *    everything else copied byte-for-byte
+ *  - audio is ADTS (ID3 tags skipped by [AdtsAudioReader])
+ * Verification (audio span/start, counts) matches the slow path and
+ * the caller still probes the finished MP4 with MediaExtractor.
+ */
+private class FastMp4Muxer(
+    private val videoParts: List<String>,
+    private val audioParts: List<String>,
+    private val outputPath: String,
+    private val width: Int,
+    private val height: Int,
+    private val onProgress: ((Int) -> Unit)?
+) {
+    private class VideoSample(
+        val data: ByteArray,
+        val pts90: Long,
+        val dts90: Long,
+        val keyFrame: Boolean
+    )
+
+    private class TrackTables {
+        val sizes = IntVec()
+        val dts = LongVec() // normalized, track timescale
+        val ctts = IntVec() // video only; empty for audio
+        val keyFrames = IntVec() // 1-based sample numbers, video only
+        val chunkOffsets = LongVec()
+        val chunkCounts = IntVec()
+        var minPts = Long.MAX_VALUE
+        var maxPts = Long.MIN_VALUE
+        val samples: Int get() = sizes.size
+    }
+
+    // ---- TS video reader -------------------------------------------------
+    private inner class TsVideoReader(paths: List<String>) {
+        // Segment files are read as one virtual concatenated stream,
+        // so merging no longer needs a separate concat copy pass.
+        private val input = BufferedInputStream(
+            SequenceInputStream(
+                Collections.enumeration(
+                    paths.map { FileInputStream(it) }
+                )
+            ),
+            1024 * 1024
+        )
+        val fileLength = paths.sumOf { File(it).length() }
+        private var buf = ByteArray(4 * 1024 * 1024)
+        private var bufLen = 0
+        private var bufPos = 0
+        private var eof = false
+        var bytesConsumed = 0L
+            private set
+        private var pmtPid = -1
+        private var videoPid = -1
+        private var sawPat = false
+
+        // Current access unit being gathered.
+        private var au = ByteArray(256 * 1024)
+        private var auLen = 0
+        private var auPts = -1L
+        private var auDts = -1L
+        private var auStarted = false
+        private var finished = false
+        var sps: ByteArray? = null
+            private set
+        var pps: ByteArray? = null
+            private set
+
+        fun close() {
+            try {
+                input.close()
+            } catch (_: Exception) {
+            }
+        }
+
+        /** Next packet payload view: returns (offset,len,pid,pusi) via fields. */
+        private var pktOff = 0
+        private var pktLen = 0
+        private var pktPid = -1
+        private var pktPusi = false
+
+        private fun nextPacket(): Boolean {
+            while (bufLen - bufPos < 188) {
+                if (eof) {
+                    if (bufLen - bufPos == 0) return false
+                    throw FastMuxUnsupported("TS truncated packet")
+                }
+                if (bufPos > 0) {
+                    System.arraycopy(buf, bufPos, buf, 0, bufLen - bufPos)
+                    bufLen -= bufPos
+                    bufPos = 0
+                }
+                val read = input.read(buf, bufLen, buf.size - bufLen)
+                if (read < 0) eof = true else bufLen += read
+            }
+            val p = bufPos
+            if (buf[p] != 0x47.toByte()) {
+                throw FastMuxUnsupported("TS sync lost at $bytesConsumed")
+            }
+            val tei = buf[p + 1].toInt() and 0x80 != 0
+            pktPusi = buf[p + 1].toInt() and 0x40 != 0
+            pktPid = ((buf[p + 1].toInt() and 0x1F) shl 8) or
+                (buf[p + 2].toInt() and 0xFF)
+            val afc = (buf[p + 3].toInt() shr 4) and 0x03
+            var off = p + 4
+            if (afc == 0) throw FastMuxUnsupported("TS bad adaptation control")
+            if (afc == 2 || afc == 3) {
+                val afl = buf[off].toInt() and 0xFF
+                off += 1 + afl
+                if (off > p + 188) {
+                    throw FastMuxUnsupported("TS bad adaptation field")
+                }
+            }
+            pktOff = off
+            pktLen = if (afc == 2 || tei) 0 else p + 188 - off
+            bufPos += 188
+            bytesConsumed += 188
+            return true
+        }
+
+        private fun parsePat(off: Int, len: Int) {
+            var i = off
+            if (pktPusi) {
+                if (len < 1) return
+                i += 1 + (buf[i].toInt() and 0xFF)
+            }
+            if (i + 8 > off + len) return
+            if (buf[i].toInt() != 0) return // table_id
+            val sectionLength = ((buf[i + 1].toInt() and 0x0F) shl 8) or
+                (buf[i + 2].toInt() and 0xFF)
+            var j = i + 8
+            val end = minOf(off + len, i + 3 + sectionLength - 4)
+            while (j + 4 <= end) {
+                val program = ((buf[j].toInt() and 0xFF) shl 8) or
+                    (buf[j + 1].toInt() and 0xFF)
+                val pid = ((buf[j + 2].toInt() and 0x1F) shl 8) or
+                    (buf[j + 3].toInt() and 0xFF)
+                if (program != 0) pmtPid = pid
+                j += 4
+            }
+            sawPat = true
+        }
+
+        private fun parsePmt(off: Int, len: Int) {
+            var i = off
+            if (pktPusi) {
+                if (len < 1) return
+                i += 1 + (buf[i].toInt() and 0xFF)
+            }
+            if (i + 12 > off + len) return
+            if (buf[i].toInt() != 2) return // table_id PMT
+            val sectionLength = ((buf[i + 1].toInt() and 0x0F) shl 8) or
+                (buf[i + 2].toInt() and 0xFF)
+            val programInfoLength = ((buf[i + 10].toInt() and 0x0F) shl 8) or
+                (buf[i + 11].toInt() and 0xFF)
+            var j = i + 12 + programInfoLength
+            val end = minOf(off + len, i + 3 + sectionLength - 4)
+            var found = -1
+            while (j + 5 <= end) {
+                val streamType = buf[j].toInt() and 0xFF
+                val pid = ((buf[j + 1].toInt() and 0x1F) shl 8) or
+                    (buf[j + 2].toInt() and 0xFF)
+                val esInfoLength = ((buf[j + 3].toInt() and 0x0F) shl 8) or
+                    (buf[j + 4].toInt() and 0xFF)
+                when (streamType) {
+                    0x1B -> { // H.264
+                        if (found >= 0 && found != pid) {
+                            throw FastMuxUnsupported("multiple H.264 streams")
+                        }
+                        found = pid
+                    }
+                    0x24, 0x42, 0x10, 0x02, 0x01 -> throw FastMuxUnsupported(
+                        "video stream type 0x${streamType.toString(16)} not H.264"
+                    )
+                }
+                j += 5 + esInfoLength
+            }
+            if (found >= 0) videoPid = found
+        }
+
+        private fun appendAu(off: Int, len: Int) {
+            if (len <= 0) return
+            if (auLen + len > au.size) {
+                var cap = au.size
+                while (cap < auLen + len) cap *= 2
+                au = au.copyOf(cap)
+            }
+            System.arraycopy(buf, off, au, auLen, len)
+            auLen += len
+        }
+
+        private fun parsePesHeader(off: Int, len: Int): Int {
+            // Returns payload offset within packet, sets auPts/auDts.
+            if (len < 9 || buf[off].toInt() != 0 || buf[off + 1].toInt() != 0 ||
+                buf[off + 2].toInt() != 1
+            ) {
+                throw FastMuxUnsupported("video PES start code missing")
+            }
+            val streamId = buf[off + 3].toInt() and 0xFF
+            if (streamId !in 0xE0..0xEF) {
+                throw FastMuxUnsupported("video PES stream id $streamId")
+            }
+            val ptsDtsFlags = (buf[off + 7].toInt() shr 6) and 0x03
+            val headerDataLength = buf[off + 8].toInt() and 0xFF
+            var p = off + 9
+            fun timestamp(): Long {
+                val b = buf
+                return (((b[p].toLong() shr 1) and 0x07) shl 30) or
+                    ((b[p + 1].toLong() and 0xFF) shl 22) or
+                    (((b[p + 2].toLong() shr 1) and 0x7F) shl 15) or
+                    ((b[p + 3].toLong() and 0xFF) shl 7) or
+                    ((b[p + 4].toLong() shr 1) and 0x7F)
+            }
+            when (ptsDtsFlags) {
+                2 -> {
+                    if (len < 14) throw FastMuxUnsupported("short PES PTS")
+                    auPts = timestamp()
+                    auDts = auPts
+                }
+                3 -> {
+                    if (len < 19) throw FastMuxUnsupported("short PES PTS/DTS")
+                    auPts = timestamp()
+                    p += 5
+                    auDts = timestamp()
+                }
+                else -> throw FastMuxUnsupported("video PES without PTS")
+            }
+            val payloadOff = off + 9 + headerDataLength
+            if (payloadOff > off + len) {
+                throw FastMuxUnsupported("PES header overruns packet")
+            }
+            return payloadOff
+        }
+
+        /** Convert gathered Annex B AU to an AVCC sample. */
+        private fun finishAu(): VideoSample {
+            // Find NAL units.
+            var nalStarts = IntArray(64)
+            var nalCount = 0
+            var i = 0
+            val n = auLen
+            while (i + 3 <= n) {
+                if (au[i].toInt() == 0 && au[i + 1].toInt() == 0 &&
+                    au[i + 2].toInt() == 1
+                ) {
+                    if (nalCount == nalStarts.size) {
+                        nalStarts = nalStarts.copyOf(nalStarts.size * 2)
+                    }
+                    nalStarts[nalCount++] = i
+                    i += 3
+                } else {
+                    i++
+                }
+            }
+            if (nalCount == 0) throw FastMuxUnsupported("AU without NAL units")
+            var outSize = 0
+            var keyFrame = false
+            var hasSlice = false
+            // First pass: sizes + SPS/PPS capture.
+            val keep = BooleanArray(nalCount)
+            for (k in 0 until nalCount) {
+                val start = nalStarts[k]
+                var end = if (k + 1 < nalCount) nalStarts[k + 1] else n
+                // Trim trailing zero bytes that belong to the next
+                // start code prefix (00 00 00 01) or zero_byte stuffing.
+                while (end > start + 3 && au[end - 1].toInt() == 0) end--
+                val nalOff = start + 3
+                if (nalOff >= end) continue
+                val type = au[nalOff].toInt() and 0x1F
+                when (type) {
+                    7 -> { // SPS
+                        val bytes = au.copyOfRange(nalOff, end)
+                        val prev = sps
+                        if (prev == null) sps = bytes
+                        else if (!prev.contentEquals(bytes)) {
+                            throw FastMuxUnsupported("SPS changes mid-stream")
+                        }
+                    }
+                    8 -> { // PPS
+                        val bytes = au.copyOfRange(nalOff, end)
+                        val prev = pps
+                        if (prev == null) pps = bytes
+                        else if (!prev.contentEquals(bytes)) {
+                            throw FastMuxUnsupported("PPS changes mid-stream")
+                        }
+                    }
+                    9, 12 -> Unit // AUD / filler: strip
+                    else -> {
+                        keep[k] = true
+                        outSize += 4 + (end - nalOff)
+                        if (type == 5) {
+                            keyFrame = true
+                            hasSlice = true
+                        } else if (type == 1) {
+                            hasSlice = true
+                        }
+                    }
+                }
+                // Stash trimmed end in a parallel slot via nalStarts
+                // mutation is unsafe; recompute in second pass.
+            }
+            if (!hasSlice || outSize <= 0) {
+                throw FastMuxUnsupported("AU without slice NAL")
+            }
+            val out = ByteArray(outSize)
+            var o = 0
+            for (k in 0 until nalCount) {
+                if (!keep[k]) continue
+                val start = nalStarts[k]
+                var end = if (k + 1 < nalCount) nalStarts[k + 1] else n
+                while (end > start + 3 && au[end - 1].toInt() == 0) end--
+                val nalOff = start + 3
+                val nalLen = end - nalOff
+                out[o] = (nalLen shr 24).toByte()
+                out[o + 1] = (nalLen shr 16).toByte()
+                out[o + 2] = (nalLen shr 8).toByte()
+                out[o + 3] = nalLen.toByte()
+                System.arraycopy(au, nalOff, out, o + 4, nalLen)
+                o += 4 + nalLen
+            }
+            return VideoSample(out, auPts, auDts, keyFrame)
+        }
+
+        fun nextSample(): VideoSample? {
+            if (finished) return null
+            while (nextPacket()) {
+                if (pktLen <= 0) continue
+                when {
+                    pktPid == 0 -> parsePat(pktOff, pktLen)
+                    pktPid == pmtPid && pmtPid > 0 -> parsePmt(pktOff, pktLen)
+                    videoPid >= 0 && pktPid == videoPid -> {
+                        if (pktPusi) {
+                            val prev = if (auStarted && auLen > 0) {
+                                finishAu()
+                            } else {
+                                null
+                            }
+                            val prevPts = auPts
+                            val prevDts = auDts
+                            auLen = 0
+                            auStarted = true
+                            val payloadOff = parsePesHeader(pktOff, pktLen)
+                            appendAu(payloadOff, pktOff + pktLen - payloadOff)
+                            if (prev != null) {
+                                // finishAu used auPts/auDts of the
+                                // previous AU; parsePesHeader overwrote
+                                // them, so rebuild with saved values.
+                                return VideoSample(
+                                    prev.data, prevPts, prevDts, prev.keyFrame
+                                )
+                            }
+                        } else {
+                            if (!auStarted) continue // mid-AU at file start
+                            appendAu(pktOff, pktLen)
+                        }
+                    }
+                    else -> Unit // audio/other PIDs ignored
+                }
+            }
+            finished = true
+            if (!sawPat || videoPid < 0) {
+                throw FastMuxUnsupported("no PAT/PMT H.264 stream found")
+            }
+            if (auStarted && auLen > 0) {
+                val sample = finishAu()
+                auLen = 0
+                return sample
+            }
+            return null
+        }
+    }
+
+    // ---- MP4 box writing ---------------------------------------------------
+    private class BoxWriter {
+        val out = ByteArrayOutputStream()
+        fun u8(v: Int) = out.write(v and 0xFF)
+        fun u16(v: Int) {
+            out.write((v shr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+        fun u32(v: Long) {
+            out.write(((v shr 24) and 0xFF).toInt())
+            out.write(((v shr 16) and 0xFF).toInt())
+            out.write(((v shr 8) and 0xFF).toInt())
+            out.write((v and 0xFF).toInt())
+        }
+        fun u64(v: Long) {
+            u32(v shr 32)
+            u32(v)
+        }
+        fun bytes(b: ByteArray) = out.write(b)
+        fun fourcc(s: String) = out.write(s.toByteArray(Charsets.US_ASCII))
+        fun zeros(n: Int) = out.write(ByteArray(n))
+        fun box(type: String, body: BoxWriter.() -> Unit) {
+            val inner = BoxWriter()
+            inner.body()
+            u32((inner.out.size() + 8).toLong())
+            fourcc(type)
+            out.write(inner.out.toByteArray())
+        }
+        fun fullBox(type: String, version: Int, flags: Int, body: BoxWriter.() -> Unit) {
+            box(type) {
+                u8(version)
+                u8((flags shr 16) and 0xFF)
+                u8((flags shr 8) and 0xFF)
+                u8(flags and 0xFF)
+                body()
+            }
+        }
+    }
+
+    private fun runLength(values: LongArray, count: Int): List<Pair<Int, Long>> {
+        val runs = mutableListOf<Pair<Int, Long>>()
+        var i = 0
+        while (i < count) {
+            var j = i + 1
+            while (j < count && values[j] == values[i]) j++
+            runs.add((j - i) to values[i])
+            i = j
+        }
+        return runs
+    }
+
+    fun mux(): Map<String, Any?> {
+        val video = TsVideoReader(videoParts)
+        val audio = AdtsAudioReader(audioParts)
+        var output: BufferedOutputStream? = null
+        try {
+            if (!audio.probe()) {
+                throw FastMuxUnsupported("audio part is not ADTS")
+            }
+            val sampleRate = audio.sampleRate
+            val channels = audio.channels
+            val profile = audio.profile
+            if (sampleRate <= 0 || channels <= 0) {
+                throw FastMuxUnsupported("ADTS format unknown")
+            }
+
+            val firstVideo = video.nextSample()
+                ?: throw FastMuxUnsupported("no video samples")
+            var nextVideo: VideoSample? = firstVideo
+            var nextAudio: ByteArray? = audio.nextFrame()
+            if (nextAudio == null) {
+                // Let the slow path produce the exact error.
+                throw FastMuxUnsupported("no audio frames")
+            }
+            // Timestamp normalization (90 kHz video clock).
+            fun signed33(delta: Long): Long {
+                val mask = (1L shl 33) - 1
+                val d = delta and mask
+                return if (d >= (1L shl 32)) d - (1L shl 33) else d
+            }
+            val firstCtts = signed33(firstVideo.pts90 - firstVideo.dts90)
+            if (firstCtts < 0 || firstCtts > 180_000L) {
+                throw FastMuxUnsupported("composition offset $firstCtts")
+            }
+            // Same headroom idea as the slow path: first presentation
+            // time lands at >= 250 ms on both tracks.
+            val shift90 = maxOf(22_500L, firstCtts + 3_600L)
+            val shiftSamples = shift90 * sampleRate / 90_000L
+            var origin90 = firstVideo.dts90 - (shift90 - firstCtts)
+            var prevRawDts = firstVideo.dts90
+            var prevDelta90 = 3_600L
+            var videoIndex = 0
+
+            // Normalized presentation time (microseconds) of peeked items.
+            fun videoPtsUs(sample: VideoSample): Long {
+                val ctts = signed33(sample.pts90 - sample.dts90)
+                val dtsNorm = signed33(sample.dts90 - origin90)
+                return (dtsNorm + ctts) * 1_000_000L / 90_000L
+            }
+            fun audioPtsUs(index: Int): Long =
+                (shiftSamples + index * 1024L) * 1_000_000L / sampleRate
+
+            val vTables = TrackTables()
+            val aTables = TrackTables()
+            val out = BufferedOutputStream(FileOutputStream(outputPath), 1024 * 1024)
+            output = out
+            var written = 0L
+            fun writeBytes(b: ByteArray) {
+                out.write(b)
+                written += b.size
+            }
+            // ftyp
+            val ftyp = BoxWriter()
+            ftyp.box("ftyp") {
+                fourcc("isom")
+                u32(512)
+                fourcc("isom")
+                fourcc("iso2")
+                fourcc("avc1")
+                fourcc("mp41")
+            }
+            writeBytes(ftyp.out.toByteArray())
+            // mdat header (64-bit size patched at the end)
+            val mdatStart = written
+            val mdatHeader = BoxWriter()
+            mdatHeader.u32(1)
+            mdatHeader.fourcc("mdat")
+            mdatHeader.u64(0)
+            writeBytes(mdatHeader.out.toByteArray())
+
+            var lastPercent = -1
+            fun reportProgress() {
+                if (onProgress == null) return
+                val vf = if (video.fileLength > 0) {
+                    video.bytesConsumed.toDouble() / video.fileLength
+                } else {
+                    0.0
+                }
+                val percent = (vf * 100).toInt().coerceIn(0, 99)
+                if (percent != lastPercent) {
+                    lastPercent = percent
+                    onProgress(percent)
+                }
+            }
+
+            var audioIndex = 0
+            while (nextVideo != null || nextAudio != null) {
+                val chooseVideo = when {
+                    nextVideo == null -> false
+                    nextAudio == null -> true
+                    else -> videoPtsUs(nextVideo!!) <= audioPtsUs(audioIndex)
+                }
+                if (chooseVideo) {
+                    val chunkOffset = written
+                    var chunkCount = 0
+                    var chunkBytes = 0L
+                    val chunkStartUs = videoPtsUs(nextVideo!!)
+                    while (nextVideo != null && chunkBytes < 1_048_576L &&
+                        videoPtsUs(nextVideo!!) < chunkStartUs + 1_000_000L &&
+                        (nextAudio == null ||
+                            videoPtsUs(nextVideo!!) <= audioPtsUs(audioIndex) + 1_000_000L)
+                    ) {
+                        val sample = nextVideo!!
+                        val ctts = signed33(sample.pts90 - sample.dts90)
+                        if (ctts < 0 || ctts > 180_000L) {
+                            throw FastMuxUnsupported("composition offset $ctts")
+                        }
+                        if (videoIndex > 0) {
+                            val delta = signed33(sample.dts90 - prevRawDts)
+                            when {
+                                delta > 900_000L || delta < -90_000L -> {
+                                    // Segment clock discontinuity:
+                                    // rebase so DTS continues smoothly.
+                                    origin90 += delta - prevDelta90
+                                }
+                                delta <= 0L -> throw FastMuxUnsupported(
+                                    "video DTS not increasing ($delta)"
+                                )
+                                else -> prevDelta90 = delta
+                            }
+                        }
+                        prevRawDts = sample.dts90
+                        val dtsNorm = signed33(sample.dts90 - origin90)
+                        val ptsNorm = dtsNorm + ctts
+                        writeBytes(sample.data)
+                        vTables.sizes.add(sample.data.size)
+                        vTables.dts.add(dtsNorm)
+                        vTables.ctts.add(ctts.toInt())
+                        if (sample.keyFrame) {
+                            vTables.keyFrames.add(videoIndex + 1)
+                        }
+                        if (ptsNorm < vTables.minPts) vTables.minPts = ptsNorm
+                        if (ptsNorm > vTables.maxPts) vTables.maxPts = ptsNorm
+                        chunkCount++
+                        chunkBytes += sample.data.size
+                        videoIndex++
+                        nextVideo = video.nextSample()
+                    }
+                    if (chunkCount > 0) {
+                        vTables.chunkOffsets.add(chunkOffset)
+                        vTables.chunkCounts.add(chunkCount)
+                    }
+                } else {
+                    val chunkOffset = written
+                    var chunkCount = 0
+                    var chunkBytes = 0L
+                    val chunkStartUs = audioPtsUs(audioIndex)
+                    while (nextAudio != null && chunkBytes < 1_048_576L &&
+                        audioPtsUs(audioIndex) < chunkStartUs + 1_000_000L &&
+                        (nextVideo == null ||
+                            audioPtsUs(audioIndex) <= videoPtsUs(nextVideo!!) + 1_000_000L)
+                    ) {
+                        val frame = nextAudio!!
+                        val pts = shiftSamples + audioIndex * 1024L
+                        writeBytes(frame)
+                        aTables.sizes.add(frame.size)
+                        aTables.dts.add(pts)
+                        if (pts < aTables.minPts) aTables.minPts = pts
+                        if (pts > aTables.maxPts) aTables.maxPts = pts
+                        chunkCount++
+                        chunkBytes += frame.size
+                        audioIndex++
+                        nextAudio = audio.nextFrame()
+                    }
+                    if (chunkCount > 0) {
+                        aTables.chunkOffsets.add(chunkOffset)
+                        aTables.chunkCounts.add(chunkCount)
+                    }
+                }
+                reportProgress()
+            }
+
+            val sps = video.sps ?: throw FastMuxUnsupported("no SPS")
+            val pps = video.pps ?: throw FastMuxUnsupported("no PPS")
+            if (sps.size < 4) throw FastMuxUnsupported("short SPS")
+
+            // Verification, same strength as the slow path.
+            val videoSpan90 = if (vTables.samples > 0) {
+                vTables.maxPts - vTables.minPts
+            } else {
+                0L
+            }
+            val audioSpanSamples = if (aTables.samples > 1) {
+                (aTables.samples - 1) * 1024L
+            } else {
+                0L
+            }
+            val videoSpanUs = videoSpan90 * 1_000_000L / 90_000L
+            val audioSpanUs = audioSpanSamples * 1_000_000L / sampleRate
+            val firstVideoUs = vTables.minPts * 1_000_000L / 90_000L
+            val firstAudioUs = aTables.minPts * 1_000_000L / sampleRate
+            require(vTables.samples > 0) { "No video samples muxed" }
+            require(aTables.samples > 0) { "No audio samples muxed" }
+            require(kotlin.math.abs(firstAudioUs - firstVideoUs) <= 2_000_000L) {
+                "Audio starts at ${firstAudioUs}us, video at ${firstVideoUs}us"
+            }
+            require(videoSpanUs <= 10_000_000L || audioSpanUs * 2 >= videoSpanUs) {
+                "Audio too short: ${audioSpanUs / 1_000_000}s vs " +
+                    "video ${videoSpanUs / 1_000_000}s " +
+                    "(${aTables.samples} audio / ${vTables.samples} video samples)"
+            }
+
+            // Durations in track timescales (last sample + its delta).
+            fun trackDuration(t: TrackTables, lastDelta: Long): Long {
+                if (t.samples == 0) return 0
+                // MP4 DTS is implicit: stts deltas cumulate from 0, so
+                // media duration is relative to the first sample DTS.
+                return t.dts.a[t.samples - 1] - t.dts.a[0] + lastDelta
+            }
+            // Edit-list alignment (what ffmpeg writes): presentation
+            // time = implicit DTS + ctts - elst media_time, delayed by
+            // an empty edit when a track starts after the other.
+            val originUs = minOf(firstVideoUs, firstAudioUs)
+            val videoDelayMs = (firstVideoUs - originUs) / 1000L
+            val audioDelayMs = (firstAudioUs - originUs) / 1000L
+            var videoMediaTime90 = Long.MAX_VALUE
+            for (i in 0 until vTables.samples) {
+                val pts = vTables.dts.a[i] - vTables.dts.a[0] +
+                    vTables.ctts.a[i]
+                if (pts < videoMediaTime90) videoMediaTime90 = pts
+            }
+            if (videoMediaTime90 == Long.MAX_VALUE) videoMediaTime90 = 0L
+            val videoLastDelta = if (vTables.samples > 1) {
+                vTables.dts.a[vTables.samples - 1] -
+                    vTables.dts.a[vTables.samples - 2]
+            } else {
+                3_600L
+            }
+            val videoDuration90 = trackDuration(vTables, videoLastDelta)
+            val audioDurationSamples = trackDuration(aTables, 1024L)
+            val movieDurationMs = maxOf(
+                videoDelayMs + videoDuration90 * 1000L / 90_000L,
+                audioDelayMs + audioDurationSamples * 1000L / sampleRate
+            )
+            val audioBytesTotal = aTables.sizes.a
+                .take(aTables.samples).sumOf { it.toLong() }
+            val audioBitrate = if (audioSpanUs > 0) {
+                (audioBytesTotal * 8 * 1_000_000L / audioSpanUs)
+                    .coerceIn(1_000L, 10_000_000L)
+            } else {
+                128_000L
+            }
+            val asc = synthesizeAsc(sampleRate, channels, profile)
+
+            fun BoxWriter.stblVideo() {
+                fullBox("stsd", 0, 0) {
+                    u32(1)
+                    box("avc1") {
+                        zeros(6)
+                        u16(1) // data reference index
+                        u16(0) // version
+                        u16(0) // revision
+                        u32(0) // vendor
+                        u32(0) // temporal quality
+                        u32(0) // spatial quality
+                        u16(width)
+                        u16(height)
+                        u32(0x00480000) // 72 dpi horizontal
+                        u32(0x00480000) // 72 dpi vertical
+                        u32(0)
+                        u16(1) // frame count
+                        zeros(32) // compressor name
+                        u16(0x0018) // depth
+                        u16(0xFFFF) // pre-defined
+                        box("avcC") {
+                            u8(1)
+                            u8(sps[1].toInt())
+                            u8(sps[2].toInt())
+                            u8(sps[3].toInt())
+                            u8(0xFF) // 6 bits reserved + lengthSizeMinusOne=3
+                            u8(0xE1) // 3 bits reserved + 1 SPS
+                            u16(sps.size)
+                            bytes(sps)
+                            u8(1) // 1 PPS
+                            u16(pps.size)
+                            bytes(pps)
+                        }
+                    }
+                }
+                sttsBox(vTables)
+                if ((0 until vTables.samples).any { vTables.ctts.a[it] != 0 }) {
+                    val offsets = LongArray(vTables.samples) {
+                        vTables.ctts.a[it].toLong()
+                    }
+                    fullBox("ctts", 0, 0) {
+                        val runs = runLength(offsets, vTables.samples)
+                        u32(runs.size.toLong())
+                        for ((count, offset) in runs) {
+                            u32(count.toLong())
+                            u32(offset)
+                        }
+                    }
+                }
+                if (vTables.keyFrames.size in 1 until vTables.samples) {
+                    fullBox("stss", 0, 0) {
+                        u32(vTables.keyFrames.size.toLong())
+                        for (i in 0 until vTables.keyFrames.size) {
+                            u32(vTables.keyFrames.a[i].toLong())
+                        }
+                    }
+                }
+                stscStszStco(vTables)
+            }
+            fun BoxWriter.stblAudio() {
+                fullBox("stsd", 0, 0) {
+                    u32(1)
+                    box("mp4a") {
+                        zeros(6)
+                        u16(1)
+                        zeros(8) // version/revision/vendor
+                        u16(channels)
+                        u16(16) // sample size
+                        u16(0) // pre-defined
+                        u16(0) // reserved
+                        u32(sampleRate.toLong() shl 16)
+                        box("esds") {
+                            u32(0) // version/flags
+                            // ES_Descriptor
+                            u8(0x03)
+                            writeDescriptorLength(3 + 2 + 13 + 2 + asc.size + 3)
+                            u16(2) // ES_ID
+                            u8(0) // flags
+                            // DecoderConfigDescriptor
+                            u8(0x04)
+                            writeDescriptorLength(13 + 2 + asc.size)
+                            u8(0x40) // MPEG-4 AAC
+                            u8(0x15) // audio stream, upstream flag 0
+                            u8(0)
+                            u16(0) // bufferSizeDB (3 bytes total)
+                            u32(audioBitrate) // max bitrate
+                            u32(audioBitrate) // avg bitrate
+                            // DecoderSpecificInfo (AudioSpecificConfig)
+                            u8(0x05)
+                            writeDescriptorLength(asc.size)
+                            bytes(asc)
+                            // SLConfigDescriptor
+                            u8(0x06)
+                            writeDescriptorLength(1)
+                            u8(0x02)
+                        }
+                    }
+                }
+                sttsBox(aTables)
+                stscStszStco(aTables)
+            }
+
+            val moov = BoxWriter()
+            moov.box("moov") {
+                fullBox("mvhd", 0, 0) {
+                    u32(0) // creation
+                    u32(0) // modification
+                    u32(1000) // timescale
+                    u32(movieDurationMs)
+                    u32(0x00010000) // rate 1.0
+                    u16(0x0100) // volume 1.0
+                    u16(0)
+                    u32(0)
+                    u32(0)
+                    // identity matrix
+                    u32(0x00010000); u32(0); u32(0)
+                    u32(0); u32(0x00010000); u32(0)
+                    u32(0); u32(0); u32(0x40000000)
+                    zeros(24) // pre-defined
+                    u32(3) // next track id
+                }
+                // Video track
+                box("trak") {
+                    fullBox("tkhd", 0, 7) {
+                        u32(0); u32(0)
+                        u32(1) // track id
+                        u32(0)
+                        u32(videoDelayMs + videoDuration90 * 1000L / 90_000L)
+                        u32(0); u32(0)
+                        u16(0) // layer
+                        u16(0) // alternate group
+                        u16(0) // volume
+                        u16(0)
+                        u32(0x00010000); u32(0); u32(0)
+                        u32(0); u32(0x00010000); u32(0)
+                        u32(0); u32(0); u32(0x40000000)
+                        u32(width.toLong() shl 16)
+                        u32(height.toLong() shl 16)
+                    }
+                    edts(videoDelayMs, videoDuration90 * 1000L / 90_000L,
+                        videoMediaTime90)
+                    box("mdia") {
+                        fullBox("mdhd", 0, 0) {
+                            u32(0); u32(0)
+                            u32(90_000)
+                            u32(videoDuration90)
+                            u16(0x55C4) // 'und'
+                            u16(0)
+                        }
+                        fullBox("hdlr", 0, 0) {
+                            u32(0)
+                            fourcc("vide")
+                            u32(0); u32(0); u32(0)
+                            bytes("VideoHandler\u0000".toByteArray(Charsets.US_ASCII))
+                        }
+                        box("minf") {
+                            fullBox("vmhd", 0, 1) {
+                                u16(0)
+                                u16(0); u16(0); u16(0)
+                            }
+                            dinf()
+                            box("stbl") { stblVideo() }
+                        }
+                    }
+                }
+                // Audio track
+                box("trak") {
+                    fullBox("tkhd", 0, 7) {
+                        u32(0); u32(0)
+                        u32(2)
+                        u32(0)
+                        u32(audioDelayMs + audioDurationSamples * 1000L / sampleRate)
+                        u32(0); u32(0)
+                        u16(0)
+                        u16(1) // alternate group
+                        u16(0x0100) // volume 1.0
+                        u16(0)
+                        u32(0x00010000); u32(0); u32(0)
+                        u32(0); u32(0x00010000); u32(0)
+                        u32(0); u32(0); u32(0x40000000)
+                        u32(0)
+                        u32(0)
+                    }
+                    edts(audioDelayMs,
+                        audioDurationSamples * 1000L / sampleRate, 0L)
+                    box("mdia") {
+                        fullBox("mdhd", 0, 0) {
+                            u32(0); u32(0)
+                            u32(sampleRate.toLong())
+                            u32(audioDurationSamples)
+                            u16(0x55C4)
+                            u16(0)
+                        }
+                        fullBox("hdlr", 0, 0) {
+                            u32(0)
+                            fourcc("soun")
+                            u32(0); u32(0); u32(0)
+                            bytes("SoundHandler\u0000".toByteArray(Charsets.US_ASCII))
+                        }
+                        box("minf") {
+                            fullBox("smhd", 0, 0) {
+                                u16(0) // balance
+                                u16(0)
+                            }
+                            dinf()
+                            box("stbl") { stblAudio() }
+                        }
+                    }
+                }
+            }
+            val mdatSize = written - mdatStart
+            writeBytes(moov.out.toByteArray())
+            out.flush()
+            out.close()
+            output = null
+            // Patch mdat largesize.
+            RandomAccessFile(outputPath, "rw").use { raf ->
+                raf.seek(mdatStart + 8)
+                val size = mdatSize
+                for (shift in 56 downTo 0 step 8) {
+                    raf.write(((size shr shift) and 0xFF).toInt())
+                }
+            }
+            onProgress?.invoke(100)
+            return mapOf(
+                "success" to true,
+                "videoSamples" to vTables.samples,
+                "audioSamples" to aTables.samples,
+                "hasAudioTrack" to true,
+                "videoDurationUs" to videoSpanUs,
+                "audioDurationUs" to audioSpanUs,
+                "firstVideoUs" to firstVideoUs,
+                "firstAudioUs" to firstAudioUs,
+                "audioSampleRate" to sampleRate,
+                "audioChannels" to channels,
+                "adtsStripped" to aTables.samples,
+                "videoPtsFallback" to false,
+                "fastMux" to true,
+                "error" to null
+            )
+        } finally {
+            try {
+                output?.close()
+            } catch (_: Exception) {
+            }
+            video.close()
+            audio.close()
+        }
+    }
+
+    private fun BoxWriter.writeDescriptorLength(length: Int) {
+        // MPEG-4 descriptor length: 7 bits per byte, MSB = continue.
+        var remaining = length
+        val stack = mutableListOf<Int>()
+        do {
+            stack.add(remaining and 0x7F)
+            remaining = remaining shr 7
+        } while (remaining > 0)
+        for (i in stack.size - 1 downTo 0) {
+            u8(stack[i] or if (i > 0) 0x80 else 0)
+        }
+    }
+
+    private fun BoxWriter.edts(
+        delayMs: Long,
+        durationMs: Long,
+        mediaTime: Long
+    ) {
+        box("edts") {
+            fullBox("elst", 0, 0) {
+                u32(if (delayMs > 0) 2 else 1)
+                if (delayMs > 0) {
+                    u32(delayMs)
+                    u32(-1L) // empty edit: delay this track
+                    u16(1) // rate integer
+                    u16(0)
+                }
+                u32(durationMs)
+                u32(mediaTime)
+                u16(1)
+                u16(0)
+            }
+        }
+    }
+
+    private fun BoxWriter.dinf() {
+        box("dinf") {
+            fullBox("dref", 0, 0) {
+                u32(1)
+                fullBox("url ", 0, 1) {}
+            }
+        }
+    }
+
+    private fun BoxWriter.sttsBox(t: TrackTables) {
+        val deltas = LongArray(t.samples)
+        for (i in 0 until t.samples) {
+            deltas[i] = when {
+                i + 1 < t.samples -> t.dts.a[i + 1] - t.dts.a[i]
+                t.samples > 1 -> deltas[i - 1]
+                else -> 1L
+            }
+        }
+        fullBox("stts", 0, 0) {
+            val runs = runLength(deltas, t.samples)
+            u32(runs.size.toLong())
+            for ((count, delta) in runs) {
+                u32(count.toLong())
+                u32(delta)
+            }
+        }
+    }
+
+    private fun BoxWriter.stscStszStco(t: TrackTables) {
+        fullBox("stsc", 0, 0) {
+            // Run-length over samples-per-chunk.
+            val entries = mutableListOf<Pair<Int, Int>>()
+            var i = 0
+            while (i < t.chunkCounts.size) {
+                var j = i + 1
+                while (j < t.chunkCounts.size &&
+                    t.chunkCounts.a[j] == t.chunkCounts.a[i]
+                ) {
+                    j++
+                }
+                entries.add((i + 1) to t.chunkCounts.a[i])
+                i = j
+            }
+            u32(entries.size.toLong())
+            for ((firstChunk, perChunk) in entries) {
+                u32(firstChunk.toLong())
+                u32(perChunk.toLong())
+                u32(1) // sample description index
+            }
+        }
+        fullBox("stsz", 0, 0) {
+            u32(0) // sample size (variable)
+            u32(t.samples.toLong())
+            for (i in 0 until t.samples) u32(t.sizes.a[i].toLong())
+        }
+        val useCo64 = (0 until t.chunkOffsets.size).any {
+            t.chunkOffsets.a[it] > 0xFFFF_FFFFL
+        }
+        if (useCo64) {
+            fullBox("co64", 0, 0) {
+                u32(t.chunkOffsets.size.toLong())
+                for (i in 0 until t.chunkOffsets.size) u64(t.chunkOffsets.a[i])
+            }
+        } else {
+            fullBox("stco", 0, 0) {
+                u32(t.chunkOffsets.size.toLong())
+                for (i in 0 until t.chunkOffsets.size) u32(t.chunkOffsets.a[i])
+            }
+        }
+    }
+
+    private fun synthesizeAsc(
+        sampleRate: Int,
+        channels: Int,
+        profile: Int
+    ): ByteArray {
+        val rates = intArrayOf(
+            96000, 88200, 64000, 48000, 44100, 32000,
+            24000, 22050, 16000, 12000, 11025, 8000, 7350
+        )
+        var rateIndex = rates.indexOf(sampleRate)
+        if (rateIndex < 0) rateIndex = 4
+        val channelConfig = channels.coerceIn(1, 7)
+        val value = (profile shl 11) or (rateIndex shl 7) or
+            (channelConfig shl 3)
+        return byteArrayOf(
+            (value shr 8).toByte(),
+            (value and 0xFF).toByte()
+        )
+    }
+}
+// FASTMUX-END
 
     /**
      * Mux the video track of [videoPath] and the audio track of [audioPath]
@@ -334,7 +1456,8 @@ class MainActivity : FlutterActivity() {
      * re-download the audio. Timestamps are synthesized by the caller
      * (one AAC frame duration per frame), which is exact for ADTS.
      */
-    private class AdtsAudioReader(private val path: String) {
+    private class AdtsAudioReader(private val paths: List<String>) {
+        constructor(path: String) : this(listOf(path))
         // Buffered sequential scan (v1.4.9 merge speed): the old reader
         // did a seek + two reads + a fresh ByteArray for every AAC
         // frame (~340k frames for a 2 h movie). This one streams the
@@ -343,7 +1466,7 @@ class MainActivity : FlutterActivity() {
         // magnitude and the only per-frame allocation is the payload
         // copy the muxer needs anyway.
         private var input: BufferedInputStream? = null
-        private val fileLength = File(path).length()
+        private val fileLength = paths.sumOf { File(it).length() }
         var sampleRate = 0
             private set
         var channels = 0
@@ -366,7 +1489,14 @@ class MainActivity : FlutterActivity() {
 
         private fun open() {
             if (input == null) {
-                input = BufferedInputStream(FileInputStream(path), 256 * 1024)
+                input = BufferedInputStream(
+                    SequenceInputStream(
+                        Collections.enumeration(
+                            paths.map { FileInputStream(it) }
+                        )
+                    ),
+                    256 * 1024
+                )
             }
         }
 
@@ -505,7 +1635,214 @@ class MainActivity : FlutterActivity() {
     }
 
 
+    /**
+     * Probe a finished MP4: both tracks present, sane audio format,
+     * first audio sample raw AAC (not ADTS-framed). Throws with the
+     * exact reason; returns (hasVideo, hasAudio).
+     */
+    private fun verifyMuxOutput(outputPath: String): Pair<Boolean, Boolean> {
+    // Verify the output container: both tracks, sane audio format,
+    // and a first audio sample that is raw AAC, not ADTS-framed.
+    var hasAudioTrack = false
+    var hasVideoTrack = false
+    val probe = MediaExtractor()
+    try {
+        probe.setDataSource(outputPath)
+        val probeAudio = selectTrack(probe, "audio/")
+        hasAudioTrack = probeAudio >= 0
+        hasVideoTrack = selectTrack(probe, "video/") >= 0
+        if (hasAudioTrack) {
+            val format = probe.getTrackFormat(probeAudio)
+            val rate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else {
+                0
+            }
+            val channels =
+                if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                } else {
+                    0
+                }
+            require(rate > 0 && channels > 0) {
+                "Muxed audio format invalid: ${rate}Hz ${channels}ch"
+            }
+            probe.selectTrack(probeAudio)
+            // Large enough to hold a whole AAC access unit, so the
+            // ADTS check below is exact-cover, not a truncated-head
+            // guess that could false-positive on raw AAC.
+            val probeBuffer = ByteBuffer.allocateDirect(256 * 1024)
+            val size = probe.readSampleData(probeBuffer, 0)
+            require(size > 0) { "Muxed audio track has no readable sample" }
+            val head = ByteArray(minOf(size, 256 * 1024))
+            probeBuffer.position(0)
+            probeBuffer.get(head)
+            require(adtsFrameChain(head, size) == null) {
+                "Muxed audio sample is still ADTS-framed"
+            }
+        }
+    } finally {
+        try {
+            probe.release()
+        } catch (_: Exception) {
+        }
+    }
+    require(hasVideoTrack) { "Muxed file has no video track" }
+    require(hasAudioTrack) { "Muxed file has no audio track" }
+        return hasVideoTrack to hasAudioTrack
+    }
+
+    /**
+     * Mux entry point: try the fast stream-copy muxer first (H.264 TS
+     * video parts + ADTS audio parts, segment files read directly so
+     * no concat copy pass), fall back to the proven MediaExtractor ->
+     * MediaMuxer path on any doubt. Verification failures from the
+     * fast path (audio too short etc.) propagate with exact numbers;
+     * only [FastMuxUnsupported] and a failed output probe fall back.
+     */
     private fun muxMp4(
+        videoPath: String,
+        audioPath: String,
+        outputPath: String,
+        videoParts: List<String>,
+        audioParts: List<String>,
+        onProgress: ((Int) -> Unit)? = null
+    ): Map<String, Any?> {
+        val fastResult = tryFastMux(
+            videoParts, audioParts, outputPath, onProgress
+        )
+        if (fastResult != null) return fastResult
+        // Slow path needs single files: concatenate segment parts
+        // (buffered) into temp files, removed afterwards.
+        var slowVideo = videoPath
+        var slowAudio = audioPath
+        val temps = mutableListOf<File>()
+        try {
+            if (videoParts.size > 1 ||
+                (videoParts.size == 1 && videoParts[0] != videoPath)
+            ) {
+                slowVideo = "$outputPath.video.part"
+                concatParts(videoParts, slowVideo)
+                temps.add(File(slowVideo))
+            }
+            if (audioParts.size > 1 ||
+                (audioParts.size == 1 && audioParts[0] != audioPath)
+            ) {
+                slowAudio = "$outputPath.audio.part"
+                concatParts(audioParts, slowAudio)
+                temps.add(File(slowAudio))
+            }
+            return muxMp4Slow(slowVideo, slowAudio, outputPath, onProgress)
+        } finally {
+            temps.forEach {
+                try {
+                    it.delete()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun concatParts(parts: List<String>, dest: String) {
+        BufferedOutputStream(FileOutputStream(dest), 1024 * 1024).use { out ->
+            val buffer = ByteArray(1024 * 1024)
+            for (part in parts) {
+                FileInputStream(part).use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Fast mux attempt; null means "use the slow path". */
+    private fun tryFastMux(
+        videoParts: List<String>,
+        audioParts: List<String>,
+        outputPath: String,
+        onProgress: ((Int) -> Unit)?
+    ): Map<String, Any?>? {
+        // Eligibility: TS video (sync byte at packet boundaries),
+        // H.264 with known dimensions and no rotation (rotation would
+        // need a tkhd matrix; the slow path handles it).
+        val firstVideo = videoParts.firstOrNull { File(it).length() > 0 }
+            ?: return null
+        try {
+            FileInputStream(firstVideo).use { input ->
+                val head = ByteArray(377)
+                var read = 0
+                while (read < head.size) {
+                    val n = input.read(head, read, head.size - read)
+                    if (n < 0) break
+                    read += n
+                }
+                if (read < 189 || head[0] != 0x47.toByte() ||
+                    head[188] != 0x47.toByte()
+                ) {
+                    return null
+                }
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        var width = 0
+        var height = 0
+        val probe = MediaExtractor()
+        try {
+            probe.setDataSource(firstVideo)
+            val track = selectTrack(probe, "video/")
+            if (track < 0) return null
+            val format = probe.getTrackFormat(track)
+            if (format.getString(MediaFormat.KEY_MIME) !=
+                MediaFormat.MIMETYPE_VIDEO_AVC
+            ) {
+                return null
+            }
+            if (format.containsKey(MediaFormat.KEY_ROTATION) &&
+                format.getInteger(MediaFormat.KEY_ROTATION) != 0
+            ) {
+                return null
+            }
+            width = format.getInteger(MediaFormat.KEY_WIDTH)
+            height = format.getInteger(MediaFormat.KEY_HEIGHT)
+        } catch (_: Exception) {
+            return null
+        } finally {
+            try {
+                probe.release()
+            } catch (_: Exception) {
+            }
+        }
+        if (width <= 0 || height <= 0) return null
+        val result = try {
+            FastMp4Muxer(
+                videoParts, audioParts, outputPath, width, height, onProgress
+            ).mux()
+        } catch (e: FastMuxUnsupported) {
+            try {
+                File(outputPath).delete()
+            } catch (_: Exception) {
+            }
+            return null
+        }
+        // Same output probe as the slow path; a probe failure means
+        // the fast output cannot be trusted, so redo it slowly.
+        try {
+            verifyMuxOutput(outputPath)
+        } catch (_: Exception) {
+            try {
+                File(outputPath).delete()
+            } catch (_: Exception) {
+            }
+            return null
+        }
+        return result
+    }
+
+    private fun muxMp4Slow(
         videoPath: String,
         audioPath: String,
         outputPath: String,
@@ -809,54 +2146,7 @@ class MainActivity : FlutterActivity() {
             }
             adtsReader?.close()
         }
-        // Verify the output container: both tracks, sane audio format,
-        // and a first audio sample that is raw AAC, not ADTS-framed.
-        var hasAudioTrack = false
-        var hasVideoTrack = false
-        val probe = MediaExtractor()
-        try {
-            probe.setDataSource(outputPath)
-            val probeAudio = selectTrack(probe, "audio/")
-            hasAudioTrack = probeAudio >= 0
-            hasVideoTrack = selectTrack(probe, "video/") >= 0
-            if (hasAudioTrack) {
-                val format = probe.getTrackFormat(probeAudio)
-                val rate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                    format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                } else {
-                    0
-                }
-                val channels =
-                    if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                        format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                    } else {
-                        0
-                    }
-                require(rate > 0 && channels > 0) {
-                    "Muxed audio format invalid: ${rate}Hz ${channels}ch"
-                }
-                probe.selectTrack(probeAudio)
-                // Large enough to hold a whole AAC access unit, so the
-                // ADTS check below is exact-cover, not a truncated-head
-                // guess that could false-positive on raw AAC.
-                val probeBuffer = ByteBuffer.allocateDirect(256 * 1024)
-                val size = probe.readSampleData(probeBuffer, 0)
-                require(size > 0) { "Muxed audio track has no readable sample" }
-                val head = ByteArray(minOf(size, 256 * 1024))
-                probeBuffer.position(0)
-                probeBuffer.get(head)
-                require(adtsFrameChain(head, size) == null) {
-                    "Muxed audio sample is still ADTS-framed"
-                }
-            }
-        } finally {
-            try {
-                probe.release()
-            } catch (_: Exception) {
-            }
-        }
-        require(hasVideoTrack) { "Muxed file has no video track" }
-        require(hasAudioTrack) { "Muxed file has no audio track" }
+        val (hasVideoTrack, hasAudioTrack) = verifyMuxOutput(outputPath)
         return mapOf(
             "success" to true,
             "videoSamples" to videoState.samples,
