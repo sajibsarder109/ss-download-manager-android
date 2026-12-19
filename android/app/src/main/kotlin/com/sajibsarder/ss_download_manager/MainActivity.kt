@@ -35,6 +35,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 
 class MainActivity : FlutterActivity() {
@@ -198,31 +199,207 @@ class MainActivity : FlutterActivity() {
      * — for a ~1 GB movie that is the long finalize pause; Dart shows a
      * "Merging audio…" phase.
      */
-    private class MuxTrackState(var originUs: Long?) {
+    /**
+     * Per-track timestamp state. [stepUs] is one sample's duration
+     * (1024/sampleRate for AAC audio, 1 for video where only strict
+     * monotonicity matters) and [expectedSpan] marks audio, whose span
+     * can also be derived from the sample count.
+     *
+     * False-failure audit (v1.4.7 "Audio merge failed" with the detail
+     * truncated away): a raw-ADTS audio extractor may report sampleTime
+     * -1 or the same PTS for every frame. The old code then stamped each
+     * frame lastUs+1, so the audio span collapsed to microseconds and
+     * the span check failed a perfectly good audio track ("Audio too
+     * short: 0s vs video …"). Missing/duplicate audio PTS now advances
+     * by one AAC frame duration instead, which also writes correct
+     * timestamps into the MP4 rather than bunching every frame at the
+     * end. A raw PTS jump backwards over 1 s or forwards over 10 s
+     * between consecutive samples is a segment-concatenation clock
+     * discontinuity, not a real gap: the origin rebases so the track
+     * continues from lastUs+step instead of resetting/bunching.
+     * normalized() is idempotent for a repeated peek at the same raw
+     * PTS (the interleave loop peeks both tracks every iteration):
+     * rebasing recomputes the same origin until record() advances
+     * lastRawUs.
+     */
+    private class MuxTrackState(
+        var originUs: Long?,
+        val stepUs: Long,
+        val expectedSpan: Boolean = false
+    ) {
         var lastUs = -1L
+        var lastRawUs = -1L
         var firstWrittenUs = -1L
         var lastWrittenUs = -1L
         var samples = 0
+        var rebases = 0
 
         /** Normalized presentation time for a raw extractor timestamp. */
         fun normalized(rawUs: Long): Long {
-            if (rawUs < 0L) return if (lastUs < 0L) 0L else lastUs + 1L
+            if (rawUs < 0L) return if (lastUs < 0L) 0L else lastUs + stepUs
+            if (samples > 0 && lastRawUs >= 0L) {
+                val deltaRaw = rawUs - lastRawUs
+                if (deltaRaw < -1_000_000L || deltaRaw > 10_000_000L) {
+                    val rebased = rawUs - (lastUs + stepUs)
+                    if (originUs != rebased) {
+                        originUs = rebased
+                        rebases++
+                    }
+                }
+            }
             val origin = originUs ?: rawUs.also { originUs = it }
             var timeUs = maxOf(0L, rawUs - origin)
-            if (timeUs <= lastUs) timeUs = lastUs + 1L
+            if (timeUs <= lastUs) timeUs = lastUs + stepUs
             return timeUs
         }
 
-        fun record(timeUs: Long) {
+        fun record(timeUs: Long, rawUs: Long) {
             if (firstWrittenUs < 0L) firstWrittenUs = timeUs
             lastWrittenUs = timeUs
             lastUs = timeUs
+            if (rawUs >= 0L) lastRawUs = rawUs
             samples++
         }
 
         val spanUs: Long
-            get() = if (firstWrittenUs < 0L) 0L
-            else maxOf(0L, lastWrittenUs - firstWrittenUs)
+            get() {
+                if (firstWrittenUs < 0L) return 0L
+                val written = maxOf(0L, lastWrittenUs - firstWrittenUs)
+                // Audio span from sample count as a floor: N AAC frames
+                // are (N-1) frame durations of audio even if extractor
+                // timestamps were missing/duplicated.
+                val expected = if (expectedSpan && samples > 1) {
+                    (samples - 1) * stepUs
+                } else {
+                    0L
+                }
+                return maxOf(written, expected)
+            }
+    }
+
+    /**
+     * Frame-by-frame reader for a raw ADTS audio part, skipping ID3v2
+     * tags wherever they appear. Separate HLS audio renditions are
+     * commonly ADTS segments each prefixed with an ID3 tag; concatenated
+     * into one part file, Android's AAC MediaExtractor stops at the
+     * first internal ID3 tag — v1.4.7 extracted 133 frames (~3 s) of a
+     * 212 s video and the span check (correctly) failed the merge.
+     * Scanning the part directly extracts every frame, including from
+     * parts downloaded by older versions, so resume does not need to
+     * re-download the audio. Timestamps are synthesized by the caller
+     * (one AAC frame duration per frame), which is exact for ADTS.
+     */
+    private class AdtsAudioReader(path: String) {
+        private val raf = RandomAccessFile(path, "r")
+        private val fileLength = raf.length()
+        var sampleRate = 0
+            private set
+        var channels = 0
+            private set
+        var profile = 2 // AudioObjectType, AAC LC default
+            private set
+        private var pending: ByteArray? = null
+        private var scanned = false
+
+        /** True when the part is ADTS/ID3 audio (not TS, not MP4/M4A). */
+        fun probe(): Boolean {
+            if (fileLength < 7) return false
+            val head = ByteArray(12)
+            raf.seek(0)
+            val read = raf.read(head)
+            if (read < 7) return false
+            if (head[0] == 0x47.toByte()) return false // MPEG-TS sync
+            if (read >= 8 && head[4] == 'f'.code.toByte() &&
+                head[5] == 't'.code.toByte() && head[6] == 'y'.code.toByte()
+            ) {
+                return false // MP4/M4A: extractor path
+            }
+            raf.seek(0)
+            pending = readNextFrame()
+            scanned = true
+            return pending != null
+        }
+
+        /** Next raw AAC access unit (ADTS header stripped), or null. */
+        fun nextFrame(): ByteArray? {
+            if (!scanned) {
+                if (!probe()) return null
+            }
+            val frame = pending
+            pending = readNextFrame()
+            return frame
+        }
+
+        fun close() {
+            try {
+                raf.close()
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun readNextFrame(): ByteArray? {
+            var resyncBudget = 1_000_000L
+            while (raf.filePointer < fileLength) {
+                val pos = raf.filePointer
+                val header = ByteArray(9)
+                val read = raf.read(header)
+                if (read < 7) return null
+                // ID3v2 tag: skip header + syncsafe size (+ footer).
+                if (header[0] == 'I'.code.toByte() &&
+                    header[1] == 'D'.code.toByte() &&
+                    header[2] == '3'.code.toByte() && read >= 10 - 1
+                ) {
+                    // Need the full 10-byte header for the size.
+                    raf.seek(pos)
+                    val full = ByteArray(10)
+                    if (raf.read(full) < 10) return null
+                    if ((full[6].toInt() or full[7].toInt() or
+                            full[8].toInt() or full[9].toInt()) and 0x80 != 0
+                    ) {
+                        // Not a valid syncsafe size: resync below.
+                        raf.seek(pos + 1)
+                        if (--resyncBudget < 0) return null
+                        continue
+                    }
+                    val size = ((full[6].toInt() and 0x7F) shl 21) or
+                        ((full[7].toInt() and 0x7F) shl 14) or
+                        ((full[8].toInt() and 0x7F) shl 7) or
+                        (full[9].toInt() and 0x7F)
+                    val footer = if (full[5].toInt() and 0x10 != 0) 10 else 0
+                    raf.seek(pos + 10 + size + footer)
+                    continue
+                }
+                val b0 = header[0].toInt() and 0xFF
+                val b1 = header[1].toInt() and 0xFF
+                val sfIndex = (header[2].toInt() shr 2) and 0x0F
+                val channelConfig = ((header[2].toInt() and 0x01) shl 2) or
+                    ((header[3].toInt() shr 6) and 0x03)
+                val frameLength = (((header[3].toInt() and 0x03) shl 11) or
+                    ((header[4].toInt() and 0xFF) shl 3) or
+                    ((header[5].toInt() shr 5) and 0x07))
+                val headerSize = if (b1 and 0x01 == 1) 7 else 9
+                if (b0 != 0xFF || (b1 and 0xF6) != 0xF0 ||
+                    sfIndex >= AAC_SAMPLE_RATES.size ||
+                    frameLength <= headerSize ||
+                    pos + frameLength > fileLength
+                ) {
+                    // Garbage / false sync: advance one byte and resync.
+                    raf.seek(pos + 1)
+                    if (--resyncBudget < 0) return null
+                    continue
+                }
+                if (sampleRate == 0) {
+                    sampleRate = AAC_SAMPLE_RATES[sfIndex]
+                    channels = if (channelConfig in 1..7) channelConfig else 2
+                    profile = ((header[2].toInt() shr 6) and 0x03) + 1
+                }
+                val payload = ByteArray(frameLength - headerSize)
+                raf.seek(pos + headerSize)
+                raf.readFully(payload)
+                return payload
+            }
+            return null
+        }
     }
 
     private fun muxMp4(
@@ -239,26 +416,65 @@ class MainActivity : FlutterActivity() {
         var audioChannels = 0
         // Origins decided after peeking both first timestamps; per-track
         // alignment when the rendition clocks disagree by over 2 s.
-        val videoState = MuxTrackState(null)
-        val audioState = MuxTrackState(null)
+        // States are built once the audio format (hence AAC frame
+        // duration) is known.
+        lateinit var videoState: MuxTrackState
+        lateinit var audioState: MuxTrackState
+        // Raw ADTS/ID3 audio parts are scanned frame-by-frame (the AAC
+        // extractor stops at internal ID3 tags); TS/MP4 parts keep the
+        // extractor path.
+        var adtsReader: AdtsAudioReader? = null
         try {
             videoExtractor.setDataSource(videoPath)
-            audioExtractor.setDataSource(audioPath)
             val videoTrack = selectTrack(videoExtractor, "video/")
-            val audioTrack = selectTrack(audioExtractor, "audio/")
             require(videoTrack >= 0) { "No video track in video part" }
-            require(audioTrack >= 0) { "No audio track in audio part" }
             videoExtractor.selectTrack(videoTrack)
-            audioExtractor.selectTrack(audioTrack)
             val videoFormat = videoExtractor.getTrackFormat(videoTrack)
-            val rawAudioFormat = audioExtractor.getTrackFormat(audioTrack)
-            val audioFormat = cleanAudioFormat(rawAudioFormat)
+            val reader = AdtsAudioReader(audioPath)
+            val audioFormat: MediaFormat
+            if (reader.probe()) {
+                adtsReader = reader
+                audioFormat = MediaFormat.createAudioFormat(
+                    MediaFormat.MIMETYPE_AUDIO_AAC,
+                    reader.sampleRate,
+                    reader.channels
+                )
+                val asc = synthesizeAudioSpecificConfig(
+                    reader.sampleRate,
+                    reader.channels,
+                    reader.profile
+                )
+                audioFormat.setByteBuffer("csd-0", ByteBuffer.wrap(asc))
+                audioFormat.setInteger(MediaFormat.KEY_IS_ADTS, 0)
+                audioFormat.setInteger(MediaFormat.KEY_AAC_PROFILE, reader.profile)
+            } else {
+                reader.close()
+                audioExtractor.setDataSource(audioPath)
+                val audioTrack = selectTrack(audioExtractor, "audio/")
+                require(audioTrack >= 0) { "No audio track in audio part" }
+                audioExtractor.selectTrack(audioTrack)
+                audioFormat = cleanAudioFormat(
+                    audioExtractor.getTrackFormat(audioTrack)
+                )
+            }
             audioSampleRate = audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             audioChannels = audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            videoState = MuxTrackState(null, stepUs = 1L)
+            audioState = MuxTrackState(
+                null,
+                stepUs = if (audioSampleRate > 0) {
+                    1024L * 1_000_000L / audioSampleRate
+                } else {
+                    1L
+                },
+                expectedSpan = audioSampleRate > 0
+            )
 
             val firstVideo = videoExtractor.sampleTime
-            val firstAudio = audioExtractor.sampleTime
-            if (firstVideo >= 0L && firstAudio >= 0L &&
+            // ADTS scan path synthesizes audio timestamps from 0.
+            val firstAudio = if (adtsReader != null) 0L
+            else audioExtractor.sampleTime
+            if (adtsReader == null && firstVideo >= 0L && firstAudio >= 0L &&
                 kotlin.math.abs(firstVideo - firstAudio) <= 2_000_000L
             ) {
                 val origin = minOf(firstVideo, firstAudio)
@@ -291,19 +507,44 @@ class MainActivity : FlutterActivity() {
 
             var videoDone = false
             var audioDone = false
+            var nextAdtsFrame: ByteArray? = null
             while (!videoDone || !audioDone) {
-                val videoRaw = if (videoDone) -1L else videoExtractor.sampleTime
-                val audioRaw = if (audioDone) -1L else audioExtractor.sampleTime
-                if (videoRaw < 0L && audioRaw < 0L) break
+                // EOS is sampleSize < 0, NOT sampleTime < 0: an extractor
+                // may report -1 PTS for every sample (raw ADTS), and the
+                // old loop then never copied that track at all.
+                val videoAvail = !videoDone && videoExtractor.sampleSize >= 0L
+                if (!videoAvail) videoDone = true
+                val audioAvail: Boolean
+                val audioTime: Long
+                if (adtsReader != null) {
+                    if (!audioDone && nextAdtsFrame == null) {
+                        nextAdtsFrame = adtsReader.nextFrame()
+                        if (nextAdtsFrame == null) audioDone = true
+                    }
+                    audioAvail = nextAdtsFrame != null
+                    audioTime = if (audioAvail) {
+                        audioState.samples * audioState.stepUs
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                } else {
+                    audioAvail = !audioDone && audioExtractor.sampleSize >= 0L
+                    if (!audioAvail) audioDone = true
+                    audioTime = if (audioAvail) {
+                        audioState.normalized(audioExtractor.sampleTime)
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                }
+                if (!videoAvail && !audioAvail) break
                 // Interleave by normalized time so chunks stay in sync
                 // even when the rendition clocks differ.
-                val videoTime = if (videoDone || videoRaw < 0L) Long.MAX_VALUE
-                else videoState.normalized(videoRaw)
-                val audioTime = if (audioDone || audioRaw < 0L) Long.MAX_VALUE
-                else audioState.normalized(audioRaw)
-                if (!videoDone && videoRaw >= 0L &&
-                    (audioDone || audioRaw < 0L || videoTime <= audioTime)
-                ) {
+                val videoTime = if (videoAvail) {
+                    videoState.normalized(videoExtractor.sampleTime)
+                } else {
+                    Long.MAX_VALUE
+                }
+                if (videoAvail && (!audioAvail || videoTime <= audioTime)) {
                     if (videoExtractor.sampleSize > buffer.capacity()) {
                         buffer = ByteBuffer.allocateDirect(
                             videoExtractor.sampleSize.toInt()
@@ -316,7 +557,23 @@ class MainActivity : FlutterActivity() {
                     ) {
                         videoDone = true
                     }
-                } else if (!audioDone && audioRaw >= 0L) {
+                } else if (audioAvail && adtsReader != null) {
+                    val frame = nextAdtsFrame!!
+                    nextAdtsFrame = null
+                    if (frame.size > buffer.capacity()) {
+                        buffer = ByteBuffer.allocateDirect(frame.size)
+                    }
+                    buffer.clear()
+                    buffer.put(frame)
+                    buffer.position(0)
+                    info.offset = 0
+                    info.size = frame.size
+                    info.presentationTimeUs = audioTime
+                    info.flags = MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    muxer.writeSampleData(muxAudioTrack, buffer, info)
+                    audioState.record(audioTime, -1L)
+                    adtsStripped++
+                } else if (audioAvail) {
                     if (audioExtractor.sampleSize > buffer.capacity()) {
                         buffer = ByteBuffer.allocateDirect(
                             audioExtractor.sampleSize.toInt()
@@ -352,7 +609,9 @@ class MainActivity : FlutterActivity() {
             ) {
                 "Audio too short: ${audioState.spanUs / 1_000_000}s vs " +
                     "video ${videoState.spanUs / 1_000_000}s " +
-                    "(${audioState.samples} audio samples)"
+                    "(${audioState.samples} audio / " +
+                    "${videoState.samples} video samples, " +
+                    "rebases a${audioState.rebases}/v${videoState.rebases})"
             }
             muxer.stop()
             muxerStarted = false
@@ -377,6 +636,7 @@ class MainActivity : FlutterActivity() {
                 audioExtractor.release()
             } catch (_: Exception) {
             }
+            adtsReader?.close()
         }
         // Verify the output container: both tracks, sane audio format,
         // and a first audio sample that is raw AAC, not ADTS-framed.
@@ -405,10 +665,13 @@ class MainActivity : FlutterActivity() {
                     "Muxed audio format invalid: ${rate}Hz ${channels}ch"
                 }
                 probe.selectTrack(probeAudio)
-                val probeBuffer = ByteBuffer.allocateDirect(64 * 1024)
+                // Large enough to hold a whole AAC access unit, so the
+                // ADTS check below is exact-cover, not a truncated-head
+                // guess that could false-positive on raw AAC.
+                val probeBuffer = ByteBuffer.allocateDirect(256 * 1024)
                 val size = probe.readSampleData(probeBuffer, 0)
                 require(size > 0) { "Muxed audio track has no readable sample" }
-                val head = ByteArray(minOf(size, 8192))
+                val head = ByteArray(minOf(size, 256 * 1024))
                 probeBuffer.position(0)
                 probeBuffer.get(head)
                 require(adtsFrameChain(head, size) == null) {
@@ -472,8 +735,19 @@ class MainActivity : FlutterActivity() {
             }
         }
         if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
-            val asc = extractAudioSpecificConfig(source)
-                ?: synthesizeAudioSpecificConfig(sampleRate, channels)
+            // Keep an extracted ASC only when its sampling-frequency
+            // index and channel config agree with the track format
+            // (SBR/HE-AAC core rate may be half the output rate); a
+            // mismatched blob — e.g. a false 0x05 match inside an ESDS
+            // — would decode as silence, so synthesize instead.
+            val extracted = extractAudioSpecificConfig(source)
+            val asc = if (extracted != null &&
+                ascMatchesFormat(extracted, sampleRate, channels)
+            ) {
+                extracted
+            } else {
+                synthesizeAudioSpecificConfig(sampleRate, channels)
+            }
             format.setByteBuffer("csd-0", ByteBuffer.wrap(asc))
             format.setInteger(MediaFormat.KEY_IS_ADTS, 0)
             format.setInteger(
@@ -515,14 +789,31 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
-    private fun synthesizeAudioSpecificConfig(
+    /** ASC sampling-frequency index / channel config vs track format. */
+    private fun ascMatchesFormat(
+        asc: ByteArray,
         sampleRate: Int,
         channels: Int
+    ): Boolean {
+        if (asc.size < 2) return false
+        val rateIndex = ((asc[0].toInt() and 0x07) shl 1) or
+            ((asc[1].toInt() shr 7) and 0x01)
+        val ascChannels = (asc[1].toInt() shr 3) and 0x0F
+        if (ascChannels != 0 && ascChannels != channels) return false
+        if (rateIndex == 0x0F) return true // explicit rate follows
+        if (rateIndex >= AAC_SAMPLE_RATES.size) return false
+        val ascRate = AAC_SAMPLE_RATES[rateIndex]
+        return ascRate == sampleRate || ascRate * 2 == sampleRate
+    }
+
+    private fun synthesizeAudioSpecificConfig(
+        sampleRate: Int,
+        channels: Int,
+        profile: Int = 2 // AAC LC
     ): ByteArray {
         val sampleRateIndex = AAC_SAMPLE_RATES.indexOf(sampleRate)
         require(sampleRateIndex >= 0) { "Unsupported AAC sample rate $sampleRate" }
         require(channels in 1..7) { "Unsupported AAC channel count $channels" }
-        val profile = 2 // AAC LC
         return byteArrayOf(
             ((profile shl 3) or (sampleRateIndex shr 1)).toByte(),
             (((sampleRateIndex and 1) shl 7) or (channels shl 3)).toByte()
@@ -555,8 +846,12 @@ class MainActivity : FlutterActivity() {
         var offset = 0
         while (offset < sampleSize) {
             if (offset + 7 > head.size) {
-                return if (frames.isNotEmpty() && offset < sampleSize) {
-                    // Chain continues past the visible head: still ADTS.
+                // Chain continues past the visible head. Only flag it
+                // when at least two full frames already parsed inside
+                // the head — a single sync-like raw AAC frame whose
+                // length field happens to land past the head must not
+                // false-positive the output probe.
+                return if (frames.size >= 2 && offset < sampleSize) {
                     frames
                 } else {
                     null
@@ -595,10 +890,13 @@ class MainActivity : FlutterActivity() {
         audioSampleRate: Int,
         onAdtsStripped: ((Int) -> Unit)? = null
     ): Boolean {
+        // Capture PTS before reading: sampleTime is only guaranteed to
+        // describe the current sample until advance().
+        val rawTimeUs = extractor.sampleTime
         buffer.clear()
         val size = extractor.readSampleData(buffer, 0)
         if (size < 0) return false
-        val baseTimeUs = state.normalized(extractor.sampleTime)
+        val baseTimeUs = state.normalized(rawTimeUs)
         val flags = if (
             extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0
         ) {
@@ -624,19 +922,23 @@ class MainActivity : FlutterActivity() {
             info.size = size
             info.presentationTimeUs = baseTimeUs
             info.flags = flags
+            buffer.position(0)
             muxer.writeSampleData(muxTrack, buffer, info)
-            state.record(baseTimeUs)
+            state.record(baseTimeUs, rawTimeUs)
         } else {
             val frameDurationUs = 1024L * 1_000_000L / audioSampleRate
             frames.forEachIndexed { index, (offset, headerSize, frameLength) ->
                 var timeUs = baseTimeUs + index * frameDurationUs
-                if (timeUs <= state.lastUs) timeUs = state.lastUs + 1L
+                if (timeUs <= state.lastUs) timeUs = state.lastUs + frameDurationUs
                 info.offset = offset + headerSize
                 info.size = frameLength - headerSize
                 info.presentationTimeUs = timeUs
                 info.flags = flags
+                // The chain parse above advanced the buffer position;
+                // writeSampleData offsets are from the buffer start.
+                buffer.position(0)
                 muxer.writeSampleData(muxTrack, buffer, info)
-                state.record(timeUs)
+                state.record(timeUs, rawTimeUs)
             }
             onAdtsStripped?.invoke(frames.size)
         }
