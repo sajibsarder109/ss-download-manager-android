@@ -100,13 +100,26 @@ int? estimateFormatBytes(VideoFormat format, int durationSeconds) {
   return null;
 }
 
+/// Quality ordering for video formats at (roughly) the same height:
+/// higher frame rate first, then higher bitrate. Deduping by height on
+/// bandwidth alone could keep a 1080p30 variant over a 1080p60 one
+/// (a high-bitrate 30 fps encode can outrank 60 fps on BANDWIDTH),
+/// silently halving the motion the user picked. Pure/testable.
+int compareVideoQuality(VideoFormat a, VideoFormat b) {
+  final fps = (b.fps ?? 0).compareTo(a.fps ?? 0);
+  if (fps != 0) return fps;
+  return (b.bitrate ?? 0).compareTo(a.bitrate ?? 0);
+}
+
 /// Pick the format matching a previously chosen quality from a freshly
 /// fetched format list (used when refreshing an expired/403 media URL).
-/// For video: same height if available, else the closest height. For
+/// For video: same height if available (preferring the chosen [fps],
+/// else the highest fps, then bitrate), else the closest height. For
 /// audio-only: the highest-bitrate audio format. Null when none qualify.
 VideoFormat? matchFormat(
   List<VideoFormat> formats, {
   int? height,
+  int? fps,
   required bool audioOnly,
 }) {
   if (audioOnly) {
@@ -120,12 +133,25 @@ VideoFormat? matchFormat(
   final videos = formats.where((f) => !f.audioOnly).toList();
   if (videos.isEmpty) return null;
   if (height == null) return videos.first;
+  // Same height: never downgrade fps on a URL refresh — prefer the
+  // exact chosen fps, else the highest fps/bitrate at that height.
+  final sameHeight = videos.where((f) => f.height == height).toList()
+    ..sort(compareVideoQuality);
+  if (sameHeight.isNotEmpty) {
+    if (fps != null) {
+      for (final f in sameHeight) {
+        if (f.fps == fps) return f;
+      }
+    }
+    return sameHeight.first;
+  }
   VideoFormat? best;
   for (final f in videos) {
-    if (f.height == height) return f;
     if (f.height == null) continue;
     if (best == null ||
-        (f.height! - height).abs() < (best.height! - height).abs()) {
+        (f.height! - height).abs() < (best.height! - height).abs() ||
+        ((f.height! - height).abs() == (best.height! - height).abs() &&
+            compareVideoQuality(f, best) < 0)) {
       best = f;
     }
   }
@@ -597,7 +623,7 @@ VideoInfo parseYouTubePlayerResponse(
     if (r != 0) return r;
     final h = (b.height ?? 0).compareTo(a.height ?? 0);
     if (h != 0) return h;
-    return (b.bitrate ?? 0).compareTo(a.bitrate ?? 0);
+    return compareVideoQuality(a, b);
   });
   return VideoInfo(
     title: (title == null || title.isEmpty) ? 'YouTube video' : title,
@@ -668,7 +694,7 @@ VideoInfo? parseHlsMaster(
     }
   }
 
-  // Variants, deduped by height keeping the highest bandwidth.
+  // Variants, deduped by height keeping the highest fps, then bandwidth.
   final byHeight = <int, VideoFormat>{};
   for (var i = 0; i < lines.length; i++) {
     final line = lines[i];
@@ -692,10 +718,11 @@ VideoInfo? parseHlsMaster(
     final bandwidth = int.tryParse(attrs['BANDWIDTH'] ?? '');
     final fps = double.tryParse(attrs['FRAME-RATE'] ?? '')?.round();
     final audioUri = audioByGroup[attrs['AUDIO']]?.uri;
+    final fpsSuffix = (fps != null && fps > 30) ? '$fps' : '';
     final format = VideoFormat(
       label: audioUri != null
-          ? '${height}p • MP4 • with audio'
-          : '${height}p • MP4 • no audio',
+          ? '${height}p$fpsSuffix • MP4 • with audio'
+          : '${height}p$fpsSuffix • MP4 • no audio',
       url: _resolveHlsUrl(variantUrl, baseUrl),
       height: height,
       fps: fps,
@@ -706,14 +733,17 @@ VideoInfo? parseHlsMaster(
       isHls: true,
     );
     final existing = byHeight[height];
-    if (existing == null || (bandwidth ?? 0) > (existing.bitrate ?? 0)) {
+    if (existing == null || compareVideoQuality(format, existing) < 0) {
       byHeight[height] = format;
     }
   }
   if (byHeight.isEmpty) return null;
 
   final formats = byHeight.values.toList()
-    ..sort((a, b) => (b.height ?? 0).compareTo(a.height ?? 0));
+    ..sort((a, b) {
+      final h = (b.height ?? 0).compareTo(a.height ?? 0);
+      return h != 0 ? h : compareVideoQuality(a, b);
+    });
   // Audio-only choice from the best audio rendition.
   if (audioByGroup.isNotEmpty) {
     final best = audioByGroup.values.reduce(
@@ -1159,25 +1189,32 @@ VideoInfo? parseNewPipeResult(
   final formats = <VideoFormat>[];
   final seenHeights = <int>{};
   final videos = streamsOf('videoStreams')
-    ..sort(
-      (a, b) => ((b['height'] as num?)?.toInt() ?? 0).compareTo(
-        (a['height'] as num?)?.toInt() ?? 0,
-      ),
-    );
+    ..sort((a, b) {
+      final h = ((b['height'] as num?)?.toInt() ?? 0)
+          .compareTo((a['height'] as num?)?.toInt() ?? 0);
+      if (h != 0) return h;
+      final fps = ((b['fps'] as num?)?.toInt() ?? 0)
+          .compareTo((a['fps'] as num?)?.toInt() ?? 0);
+      if (fps != 0) return fps;
+      return ((b['bitrate'] as num?)?.toInt() ?? 0)
+          .compareTo((a['bitrate'] as num?)?.toInt() ?? 0);
+    });
   for (final v in videos) {
     final height = (v['height'] as num?)?.toInt();
     if (height == null || height <= 0 || !seenHeights.add(height)) continue;
     final format = '${v['format'] ?? ''}'.toUpperCase();
     final container = format.contains('WEBM') ? 'webm' : 'mp4';
     final videoOnly = v['isVideoOnly'] == true;
+    final fpsValue = (v['fps'] as num?)?.toInt();
+    final fpsSuffix = (fpsValue != null && fpsValue > 30) ? '$fpsValue' : '';
     formats.add(
       VideoFormat(
-        label: '${height}p • ${container.toUpperCase()}'
+        label: '${height}p$fpsSuffix • ${container.toUpperCase()}'
             '${videoOnly && bestAudio != null ? ' • with audio' : ''}'
             ' • may stop (no HLS)',
         url: v['url'] as String,
         height: height,
-        fps: (v['fps'] as num?)?.toInt(),
+        fps: fpsValue,
         bitrate: (v['bitrate'] as num?)?.toInt(),
         container: container,
         hasAudio: !videoOnly || bestAudio != null,

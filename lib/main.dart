@@ -177,6 +177,25 @@ int id3v2TagLength(List<int> head) {
   return 10 + size + footer;
 }
 
+/// Headroom added to both tracks' timestamps when muxing. Video samples
+/// arrive in decode order; with B-frames their presentation timestamps
+/// step backwards by the reorder delay (a few frames) after each P/I
+/// frame. Shifting both tracks by this much keeps every B-frame PTS
+/// >= 0 without clamping, so original PTS deltas survive exactly.
+/// Clamping non-monotonic PTS to lastUs+1us (the old behaviour) bunched
+/// every B-frame onto the preceding P-frame's timestamp — the picture
+/// then advanced in GOP-sized bursts, which reads as low FPS / stutter
+/// even though no frame was dropped. Mirrored in MainActivity.kt.
+const muxPtsShiftUs = 250000;
+
+/// Written presentation time for one video sample: a constant origin
+/// shift only, never a monotonic clamp, so B-frame PTS deltas are
+/// preserved exactly. Pure/testable mirror of the Kotlin muxer.
+int muxVideoPtsUs({required int rawUs, required int originUs}) {
+  final shifted = rawUs - originUs;
+  return shifted < 0 ? 0 : shifted;
+}
+
 /// Timestamp origins for muxing two separately-downloaded renditions.
 /// When both first timestamps exist and agree within 2 s they share one
 /// clock, so a common origin preserves A/V sync. A bigger disagreement
@@ -195,7 +214,8 @@ int id3v2TagLength(List<int> head) {
   if (firstVideoUs >= 0 &&
       firstAudioUs >= 0 &&
       (firstVideoUs - firstAudioUs).abs() <= 2000000) {
-    final origin = firstVideoUs < firstAudioUs ? firstVideoUs : firstAudioUs;
+    final origin = (firstVideoUs < firstAudioUs ? firstVideoUs : firstAudioUs) -
+        muxPtsShiftUs;
     return (
       videoOriginUs: origin,
       audioOriginUs: origin,
@@ -203,8 +223,8 @@ int id3v2TagLength(List<int> head) {
     );
   }
   return (
-    videoOriginUs: firstVideoUs > 0 ? firstVideoUs : 0,
-    audioOriginUs: firstAudioUs > 0 ? firstAudioUs : 0,
+    videoOriginUs: (firstVideoUs > 0 ? firstVideoUs : 0) - muxPtsShiftUs,
+    audioOriginUs: (firstAudioUs > 0 ? firstAudioUs : 0) - muxPtsShiftUs,
     alignedPerTrack: true,
   );
 }
@@ -228,6 +248,7 @@ class MuxResult {
   final int audioSampleRate;
   final int audioChannels;
   final int adtsStripped;
+  final bool videoPtsFallback;
   final String? error;
   const MuxResult({
     required this.success,
@@ -241,6 +262,7 @@ class MuxResult {
     this.audioSampleRate = 0,
     this.audioChannels = 0,
     this.adtsStripped = 0,
+    this.videoPtsFallback = false,
     this.error,
   });
   bool get hasAudio {
@@ -258,7 +280,15 @@ class MuxResult {
   String get audioDiag {
     final seconds = (audioDurationUs / 1000000).round();
     final rate = audioSampleRate > 0 ? ' ${audioSampleRate}Hz' : '';
-    return 'audio $audioSamples samples/${seconds}s$rate';
+    // Video fps proof from samples/span, so a screenshot settles
+    // whether the muxed file really carries 30/60 fps.
+    final fpsValue = videoDurationUs > 0 && videoSamples > 1
+        ? (videoSamples * 1000000 / videoDurationUs).round()
+        : 0;
+    final fps = fpsValue >= 10
+        ? ' • video ${fpsValue}fps${videoPtsFallback ? ' (pts-fallback)' : ''}'
+        : '';
+    return 'audio $audioSamples samples/${seconds}s$rate$fps';
   }
 }
 
@@ -278,6 +308,7 @@ MuxResult parseMuxResult(Object? raw) {
       audioSampleRate: field('audioSampleRate'),
       audioChannels: field('audioChannels'),
       adtsStripped: field('adtsStripped'),
+      videoPtsFallback: raw['videoPtsFallback'] == true,
       error: raw['error']?.toString(),
     );
   }
@@ -781,6 +812,7 @@ class DownloadItem {
   String? audioUrl; // paired audio stream to mux in (YouTube adaptive)
   String? sourceUrl; // original page URL (YouTube) for refreshing 403 URLs
   int? formatHeight; // chosen video height, to re-match after refresh
+  int? formatFps; // chosen fps, so a URL refresh never downgrades 60->30
   int audioBytes; // expected audio size, 0 unknown/none
   int audioDownloaded = 0;
   int videoBytes; // size of the main (video) stream alone, -1 unknown
@@ -813,6 +845,7 @@ class DownloadItem {
   // since this run started (drives the Connecting phase + 30 s zero-byte
   // hard timeout) and whether that timeout already fired.
   int bytesReceivedThisRun = 0;
+  int mergePercent = -1; // transient mux progress 0-100, -1 unknown
   bool stallTimeoutRequested = false;
   // Media requests go out WITHOUT cookies by default (login must not be
   // required, and stale saved cookies can themselves cause 403s). On a
@@ -838,6 +871,7 @@ class DownloadItem {
     this.audioUrl,
     this.sourceUrl,
     this.formatHeight,
+    this.formatFps,
     this.audioBytes = 0,
     this.audioDownloaded = 0,
     this.videoBytes = -1,
@@ -911,6 +945,7 @@ class DownloadItem {
         'audioUrl': audioUrl,
         'sourceUrl': sourceUrl,
         'formatHeight': formatHeight,
+        'formatFps': formatFps,
         'audioBytes': audioBytes,
         'audioDownloaded': audioDownloaded,
         'videoBytes': videoBytes,
@@ -954,6 +989,7 @@ class DownloadItem {
       audioUrl: j['audioUrl'] as String?,
       sourceUrl: j['sourceUrl'] as String?,
       formatHeight: (j['formatHeight'] as num?)?.toInt(),
+      formatFps: (j['formatFps'] as num?)?.toInt(),
       audioBytes: (j['audioBytes'] as num?)?.toInt() ?? 0,
       audioDownloaded: (j['audioDownloaded'] as num?)?.toInt() ?? 0,
       videoBytes: (j['videoBytes'] as num?)?.toInt() ?? -1,
@@ -1040,6 +1076,9 @@ class DownloadManager extends ChangeNotifier {
 
   String t(String key) =>
       kStrings[language]?[key] ?? kStrings['en']![key] ?? key;
+
+  /// Public UI refresh for platform callbacks (mux progress).
+  void refreshUi() => notifyListeners();
 
   int get activeCount =>
       items.where((i) => i.status == DlStatus.downloading).length;
@@ -1259,6 +1298,7 @@ class DownloadManager extends ChangeNotifier {
     int? audioBytes,
     String? sourceUrl,
     int? formatHeight,
+    int? formatFps,
     bool isHls = false,
     int estimatedBytes = 0,
     int formatBitrate = 0,
@@ -1278,6 +1318,7 @@ class DownloadManager extends ChangeNotifier {
       audioBytes: audioBytes ?? 0,
       sourceUrl: sourceUrl,
       formatHeight: formatHeight,
+      formatFps: formatFps,
       isHls: isHls,
       estimatedBytes: estimatedBytes,
       formatBitrate: formatBitrate,
@@ -1671,6 +1712,7 @@ class DownloadManager extends ChangeNotifier {
         final matched = matchFormat(
           info.formats,
           height: item.formatHeight,
+          fps: item.formatFps,
           audioOnly: false,
         );
         if (matched == null) {
@@ -1985,6 +2027,7 @@ class DownloadManager extends ChangeNotifier {
         // Show finalize progress instead of stale 100% download progress.
         item.phase = 'merging';
         item.diagStage = 'merging';
+        item.mergePercent = 0;
         item.speedBps = 0;
         persist();
         notifyListeners();
@@ -1992,6 +2035,7 @@ class DownloadManager extends ChangeNotifier {
         try {
           result = parseMuxResult(
             await systemChannel.invokeMethod<Object>('muxMp4', {
+              'id': item.id,
               'video': part.path,
               'audio': audioPart.path,
               'output': finalPath,
@@ -2001,6 +2045,7 @@ class DownloadManager extends ChangeNotifier {
           result = MuxResult(success: false, error: '$e');
         } finally {
           item.phase = null;
+          item.mergePercent = -1;
         }
         if (result.hasAudio && await safeFileLength(File(finalPath)) > 0) {
           if (await part.exists()) await part.delete();
@@ -3045,7 +3090,7 @@ ThemeData glassTheme(Brightness brightness) {
       ),
     ),
     dialogTheme: DialogThemeData(
-      backgroundColor: scheme.surface.withValues(alpha: dark ? 0.92 : 0.94),
+      backgroundColor: scheme.surface.withValues(alpha: dark ? 0.72 : 0.80),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
         side: BorderSide(color: glassBorder),
@@ -3088,6 +3133,111 @@ ThemeData glassTheme(Brightness brightness) {
         borderRadius: BorderRadius.circular(18),
         side: BorderSide(color: glassBorder),
       ),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        backgroundColor: scheme.primary.withValues(alpha: dark ? 0.78 : 0.85),
+        foregroundColor: Colors.white,
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: glassBorder),
+        ),
+      ),
+    ),
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        backgroundColor: glass,
+        foregroundColor: scheme.onSurface,
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: glassBorder),
+        ),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        backgroundColor: glass,
+        foregroundColor: scheme.onSurface,
+        side: BorderSide(color: glassBorder),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+        ),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        foregroundColor: scheme.primary,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+      ),
+    ),
+    iconButtonTheme: IconButtonThemeData(
+      style: IconButton.styleFrom(
+        backgroundColor: glass,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: glassBorder),
+        ),
+      ),
+    ),
+    segmentedButtonTheme: SegmentedButtonThemeData(
+      style: SegmentedButton.styleFrom(
+        backgroundColor: glass,
+        selectedBackgroundColor:
+            scheme.primary.withValues(alpha: dark ? 0.50 : 0.35),
+        side: BorderSide(color: glassBorder),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+        ),
+      ),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: WidgetStateProperty.resolveWith(
+        (states) => states.contains(WidgetState.selected)
+            ? Colors.white
+            : scheme.onSurface.withValues(alpha: 0.7),
+      ),
+      trackColor: WidgetStateProperty.resolveWith(
+        (states) => states.contains(WidgetState.selected)
+            ? scheme.primary.withValues(alpha: 0.75)
+            : glass,
+      ),
+      trackOutlineColor: WidgetStatePropertyAll(glassBorder),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: scheme.surface.withValues(alpha: dark ? 0.82 : 0.88),
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: glassBorder),
+      ),
+    ),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: scheme.surface.withValues(alpha: dark ? 0.82 : 0.88),
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+        side: BorderSide(color: glassBorder),
+      ),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      backgroundColor: scheme.surface.withValues(alpha: dark ? 0.88 : 0.92),
+      contentTextStyle: TextStyle(color: scheme.onSurface),
+      elevation: 0,
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: glassBorder),
+      ),
+    ),
+    bannerTheme: MaterialBannerThemeData(
+      backgroundColor: glass,
+      elevation: 0,
     ),
     listTileTheme: const ListTileThemeData(tileColor: Colors.transparent),
     dividerTheme: DividerThemeData(color: glassBorder),
@@ -3179,6 +3329,77 @@ class GlassCard extends StatelessWidget {
   }
 }
 
+/// Frosted-glass dialog: backdrop blur over the gradient, translucent
+/// surface, light border. Replaces AlertDialog everywhere (Add
+/// Download, quality picker, properties, menus' dialogs) so the
+/// Liquid Glass look is consistent and the dialog visibly floats over
+/// the app instead of reading as an opaque sheet.
+class GlassDialog extends StatelessWidget {
+  final Widget? icon;
+  final Widget? title;
+  final Widget? content;
+  final List<Widget>? actions;
+  const GlassDialog(
+      {super.key, this.icon, this.title, this.content, this.actions});
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final scheme = Theme.of(context).colorScheme;
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(24),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 560),
+            decoration: BoxDecoration(
+              color: scheme.surface.withValues(alpha: dark ? 0.62 : 0.72),
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(
+                color: dark
+                    ? Colors.white.withValues(alpha: 0.22)
+                    : Colors.white.withValues(alpha: 0.70),
+              ),
+            ),
+            padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (icon != null) ...[
+                  Center(child: icon),
+                  const SizedBox(height: 12),
+                ],
+                if (title != null) ...[
+                  DefaultTextStyle(
+                    style: Theme.of(context).textTheme.titleLarge!,
+                    child: title!,
+                  ),
+                  const SizedBox(height: 16),
+                ],
+                if (content != null) Flexible(child: content!),
+                if (actions != null && actions!.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  Wrap(
+                    alignment: WrapAlignment.end,
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: actions!,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class SsdmApp extends StatelessWidget {
   const SsdmApp({super.key});
   @override
@@ -3232,6 +3453,22 @@ class _DownloadsPageState extends State<DownloadsPage>
         );
       }
     };
+    systemChannel.setMethodCallHandler((call) async {
+      if (call.method == 'muxProgress') {
+        final args = call.arguments as Map?;
+        final id = args?['id']?.toString();
+        final percent = (args?['percent'] as num?)?.toInt();
+        if (id != null && percent != null) {
+          for (final item in manager.items) {
+            if (item.id == id && item.phase == 'merging') {
+              item.mergePercent = percent.clamp(0, 100);
+              manager.refreshUi();
+              break;
+            }
+          }
+        }
+      }
+    });
     shareChannel.setMethodCallHandler((call) async {
       if (call.method == 'onSharedText') {
         final text = call.arguments as String?;
@@ -3287,7 +3524,7 @@ class _DownloadsPageState extends State<DownloadsPage>
     manager.lastClipboardOffered = url;
     final go = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => GlassDialog(
         icon: const Icon(Icons.link, size: 36),
         title: Text(manager.t('linkDetected')),
         content: Text(url, maxLines: 3, overflow: TextOverflow.ellipsis),
@@ -3363,14 +3600,6 @@ class _DownloadsPageState extends State<DownloadsPage>
                 icon: const Icon(Icons.play_circle_outline),
                 tooltip: manager.t('resumeAll'),
                 onPressed: manager.resumeAll,
-              ),
-              IconButton(
-                icon: const Icon(Icons.settings),
-                tooltip: manager.t('settings'),
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => const SettingsPage()),
-                ),
               ),
             ],
           ),
@@ -3515,7 +3744,7 @@ class DownloadTile extends StatelessWidget {
     final connecting =
         item.phase == 'connecting' && item.status == DlStatus.downloading;
     final statusText = merging
-        ? manager.t('merging')
+        ? '${manager.t('merging')}${item.mergePercent >= 0 ? ' ${item.mergePercent}%' : ''}'
         : connecting
             ? manager.t('connecting')
             : manager.t(item.status.name);
@@ -3571,7 +3800,9 @@ class DownloadTile extends StatelessWidget {
             LinearProgressIndicator(
               value: item.status == DlStatus.completed
                   ? 1
-                  : (item.displayTotalBytes > 0 ? item.progress : null),
+                  : merging && item.mergePercent >= 0
+                      ? item.mergePercent / 100
+                      : (item.displayTotalBytes > 0 ? item.progress : null),
             ),
             const SizedBox(height: 4),
             Text(
@@ -3671,7 +3902,7 @@ class DownloadTile extends StatelessWidget {
         final ok = await showDialog<bool>(
           context: context,
           builder: (ctx) => StatefulBuilder(
-            builder: (ctx, setS) => AlertDialog(
+            builder: (ctx, setS) => GlassDialog(
               title: Text(manager.t('delete')),
               content: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -3720,7 +3951,7 @@ class _PropertiesDialogState extends State<PropertiesDialog> {
   @override
   Widget build(BuildContext context) {
     final i = widget.item;
-    return AlertDialog(
+    return GlassDialog(
       title: Text(manager.t('properties')),
       content: SingleChildScrollView(
         child: Column(
@@ -3836,7 +4067,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
     if (!manager.isDuplicate(url)) return true;
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => GlassDialog(
         title: Text(manager.t('duplicateTitle')),
         content: Text(manager.t('duplicateBody')),
         actions: [
@@ -3900,7 +4131,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       if (!mounted) return;
       final chosen = await showDialog<VideoFormat>(
         context: context,
-        builder: (ctx) => AlertDialog(
+        builder: (ctx) => GlassDialog(
           title: Text(manager.t('chooseQuality')),
           content: SizedBox(
             width: double.maxFinite,
@@ -3949,6 +4180,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
         audioBytes: chosen.audioSizeBytes,
         sourceUrl: info.pageUrl.isEmpty ? null : info.pageUrl,
         formatHeight: chosen.height,
+        formatFps: chosen.fps,
         isHls: chosen.isHls,
         estimatedBytes: estimateFormatBytes(chosen, info.durationSeconds) ?? 0,
         formatBitrate: chosen.bitrate ?? 0,
@@ -3964,7 +4196,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
+    return GlassDialog(
       title: Text(manager.t('addDownload')),
       content: SingleChildScrollView(
         child: Column(
@@ -3977,7 +4209,6 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
               maxLines: 2,
               decoration: InputDecoration(
                 labelText: manager.t('url'),
-                border: const OutlineInputBorder(),
                 suffixIcon: IconButton(
                   icon: const Icon(Icons.content_paste),
                   tooltip: manager.t('paste'),
@@ -4007,7 +4238,6 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
               controller: _name,
               decoration: InputDecoration(
                 labelText: manager.t('fileNameOptional'),
-                border: const OutlineInputBorder(),
               ),
             ),
             if (_fetching) ...[
@@ -4066,184 +4296,190 @@ class SettingsPage extends StatelessWidget {
         body: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            Text(
-              manager.t('connections'),
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            Row(
-              children: [
-                Expanded(
-                  child: Slider(
-                    value: manager.connections.toDouble(),
-                    min: 1,
-                    max: 16,
-                    divisions: 15,
-                    label: '${manager.connections}',
-                    onChanged: (v) {
-                      manager.connections = v.round();
+            GlassCard(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    manager.t('connections'),
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Slider(
+                          value: manager.connections.toDouble(),
+                          min: 1,
+                          max: 16,
+                          divisions: 15,
+                          label: '${manager.connections}',
+                          onChanged: (v) {
+                            manager.connections = v.round();
+                            manager.saveSettings();
+                          },
+                        ),
+                      ),
+                      Text('${manager.connections}'),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    manager.t('concurrent'),
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Slider(
+                          value: manager.maxConcurrent.toDouble(),
+                          min: 1,
+                          max: 8,
+                          divisions: 7,
+                          label: '${manager.maxConcurrent}',
+                          onChanged: (v) {
+                            manager.maxConcurrent = v.round();
+                            manager.saveSettings();
+                            manager._pump();
+                          },
+                        ),
+                      ),
+                      Text('${manager.maxConcurrent}'),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    initialValue: '${manager.limiter.limitKBs}',
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(
+                      labelText: manager.t('speedLimit'),
+                    ),
+                    onFieldSubmitted: (v) {
+                      manager.limiter.limitKBs = int.tryParse(v) ?? 0;
                       manager.saveSettings();
                     },
                   ),
-                ),
-                Text('${manager.connections}'),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Text(
-              manager.t('concurrent'),
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            Row(
-              children: [
-                Expanded(
-                  child: Slider(
-                    value: manager.maxConcurrent.toDouble(),
-                    min: 1,
-                    max: 8,
-                    divisions: 7,
-                    label: '${manager.maxConcurrent}',
+                  const SizedBox(height: 12),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(manager.t('wifiOnly')),
+                    value: manager.wifiOnly,
                     onChanged: (v) {
-                      manager.maxConcurrent = v.round();
+                      manager.wifiOnly = v;
                       manager.saveSettings();
-                      manager._pump();
+                      if (!v) manager.resumeAll();
                     },
                   ),
-                ),
-                Text('${manager.maxConcurrent}'),
-              ],
-            ),
-            const SizedBox(height: 12),
-            TextFormField(
-              initialValue: '${manager.limiter.limitKBs}',
-              keyboardType: TextInputType.number,
-              decoration: InputDecoration(
-                labelText: manager.t('speedLimit'),
-                border: const OutlineInputBorder(),
-              ),
-              onFieldSubmitted: (v) {
-                manager.limiter.limitKBs = int.tryParse(v) ?? 0;
-                manager.saveSettings();
-              },
-            ),
-            const SizedBox(height: 12),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text(manager.t('wifiOnly')),
-              value: manager.wifiOnly,
-              onChanged: (v) {
-                manager.wifiOnly = v;
-                manager.saveSettings();
-                if (!v) manager.resumeAll();
-              },
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text(manager.t('parallelSegments')),
-              subtitle: Text(manager.t('parallelSegmentsHint')),
-              value: manager.parallelSegments,
-              onChanged: (v) {
-                manager.parallelSegments = v;
-                manager.saveSettings();
-              },
-            ),
-            TextFormField(
-              initialValue: manager.folderName,
-              decoration: InputDecoration(
-                labelText: manager.t('folderName'),
-                border: const OutlineInputBorder(),
-              ),
-              onFieldSubmitted: (v) async {
-                final name = sanitizeFileName(v.trim());
-                if (name.isEmpty) return;
-                manager.folderName = name;
-                final parent = manager.saveDir?.parent;
-                if (parent != null) {
-                  manager.saveDir = Directory('${parent.path}/$name');
-                  await manager.saveDir!.create(recursive: true);
-                }
-                manager.saveSettings();
-              },
-            ),
-            const SizedBox(height: 20),
-            Text(
-              manager.t('theme'),
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            SegmentedButton<ThemeMode>(
-              segments: [
-                ButtonSegment(
-                  value: ThemeMode.system,
-                  label: Text(manager.t('system')),
-                ),
-                ButtonSegment(
-                  value: ThemeMode.light,
-                  label: Text(manager.t('light')),
-                ),
-                ButtonSegment(
-                  value: ThemeMode.dark,
-                  label: Text(manager.t('dark')),
-                ),
-              ],
-              selected: {manager.themeMode},
-              onSelectionChanged: (s) {
-                manager.themeMode = s.first;
-                manager.saveSettings();
-              },
-            ),
-            const SizedBox(height: 20),
-            Text(
-              manager.t('language'),
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            SegmentedButton<String>(
-              segments: const [
-                ButtonSegment(value: 'en', label: Text('English')),
-                ButtonSegment(value: 'bn', label: Text('বাংলা')),
-              ],
-              selected: {manager.language},
-              onSelectionChanged: (s) {
-                manager.language = s.first;
-                manager.saveSettings();
-              },
-            ),
-            const SizedBox(height: 24),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.account_circle),
-              title: Text(manager.t('ytLogin')),
-              subtitle: Text(
-                manager.youtubeLoggedIn
-                    ? manager.t('ytLoggedIn')
-                    : manager.t('ytNotLoggedIn'),
-              ),
-            ),
-            Row(
-              children: [
-                FilledButton(
-                  onPressed: manager.openYouTubeLogin,
-                  child: Text(manager.t('ytLoginButton')),
-                ),
-                const SizedBox(width: 12),
-                if (manager.youtubeLoggedIn)
-                  OutlinedButton(
-                    onPressed: manager.clearYouTubeLogin,
-                    child: Text(manager.t('ytClearLogin')),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(manager.t('parallelSegments')),
+                    subtitle: Text(manager.t('parallelSegmentsHint')),
+                    value: manager.parallelSegments,
+                    onChanged: (v) {
+                      manager.parallelSegments = v;
+                      manager.saveSettings();
+                    },
                   ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.folder),
-              title: Text(manager.t('saveFolder')),
-              subtitle: Text(manager.saveDir?.path ?? ''),
-            ),
-            const Divider(),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.info_outline),
-              title: const Text('SS Download Manager v1.4.5'),
-              subtitle: Text(manager.t('freeNote')),
+                  TextFormField(
+                    initialValue: manager.folderName,
+                    decoration: InputDecoration(
+                      labelText: manager.t('folderName'),
+                    ),
+                    onFieldSubmitted: (v) async {
+                      final name = sanitizeFileName(v.trim());
+                      if (name.isEmpty) return;
+                      manager.folderName = name;
+                      final parent = manager.saveDir?.parent;
+                      if (parent != null) {
+                        manager.saveDir = Directory('${parent.path}/$name');
+                        await manager.saveDir!.create(recursive: true);
+                      }
+                      manager.saveSettings();
+                    },
+                  ),
+                  const SizedBox(height: 20),
+                  Text(
+                    manager.t('theme'),
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  SegmentedButton<ThemeMode>(
+                    segments: [
+                      ButtonSegment(
+                        value: ThemeMode.system,
+                        label: Text(manager.t('system')),
+                      ),
+                      ButtonSegment(
+                        value: ThemeMode.light,
+                        label: Text(manager.t('light')),
+                      ),
+                      ButtonSegment(
+                        value: ThemeMode.dark,
+                        label: Text(manager.t('dark')),
+                      ),
+                    ],
+                    selected: {manager.themeMode},
+                    onSelectionChanged: (s) {
+                      manager.themeMode = s.first;
+                      manager.saveSettings();
+                    },
+                  ),
+                  const SizedBox(height: 20),
+                  Text(
+                    manager.t('language'),
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  SegmentedButton<String>(
+                    segments: const [
+                      ButtonSegment(value: 'en', label: Text('English')),
+                      ButtonSegment(value: 'bn', label: Text('বাংলা')),
+                    ],
+                    selected: {manager.language},
+                    onSelectionChanged: (s) {
+                      manager.language = s.first;
+                      manager.saveSettings();
+                    },
+                  ),
+                  const SizedBox(height: 24),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.account_circle),
+                    title: Text(manager.t('ytLogin')),
+                    subtitle: Text(
+                      manager.youtubeLoggedIn
+                          ? manager.t('ytLoggedIn')
+                          : manager.t('ytNotLoggedIn'),
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      FilledButton(
+                        onPressed: manager.openYouTubeLogin,
+                        child: Text(manager.t('ytLoginButton')),
+                      ),
+                      const SizedBox(width: 12),
+                      if (manager.youtubeLoggedIn)
+                        OutlinedButton(
+                          onPressed: manager.clearYouTubeLogin,
+                          child: Text(manager.t('ytClearLogin')),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.folder),
+                    title: Text(manager.t('saveFolder')),
+                    subtitle: Text(manager.saveDir?.path ?? ''),
+                  ),
+                  const Divider(),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.info_outline),
+                    title: const Text('SS Download Manager v1.4.9'),
+                    subtitle: Text(manager.t('freeNote')),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -4260,7 +4496,7 @@ Future<void> showTorrentDialog(BuildContext context, String url) async {
   final isMagnet = url.toLowerCase().startsWith('magnet:');
   final choice = await showDialog<String>(
     context: context,
-    builder: (ctx) => AlertDialog(
+    builder: (ctx) => GlassDialog(
       icon: const Icon(Icons.swap_horiz, size: 36),
       title: Text(manager.t('torrentTitle')),
       content: Text(manager.t('torrentBody')),
@@ -4304,7 +4540,7 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
   showDialog(
     context: context,
     barrierDismissible: false,
-    builder: (_) => AlertDialog(
+    builder: (_) => GlassDialog(
       content: Row(
         children: [
           const CircularProgressIndicator(),
@@ -4328,7 +4564,7 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
   Navigator.pop(context); // loading
   final chosen = await showDialog<VideoFormat>(
     context: context,
-    builder: (ctx) => AlertDialog(
+    builder: (ctx) => GlassDialog(
       title: Text(manager.t('chooseQuality')),
       content: SizedBox(
         width: double.maxFinite,
@@ -4373,6 +4609,7 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
       audioBytes: chosen.audioSizeBytes,
       sourceUrl: info.pageUrl.isEmpty ? null : info.pageUrl,
       formatHeight: chosen.height,
+      formatFps: chosen.fps,
       isHls: chosen.isHls,
       estimatedBytes: estimateFormatBytes(chosen, info.durationSeconds) ?? 0,
       formatBitrate: chosen.bitrate ?? 0,
@@ -4690,7 +4927,6 @@ class _BrowserPageState extends State<BrowserPage> {
                       icon: const Icon(Icons.arrow_forward),
                       onPressed: () => _go(_address.text),
                     ),
-                    border: const OutlineInputBorder(),
                     isDense: true,
                     filled: true,
                   ),
