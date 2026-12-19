@@ -354,6 +354,40 @@ https://gv.example/seg2.ts
       ]);
       expect(parsed.durationSeconds, closeTo(12.5, 0.001));
     });
+    test('decodeTextBody: gzipped playlist bytes decode + parse', () {
+      const playlist = '#EXTM3U\n#EXTINF:5.0,\nhttps://gv.example/a0.ts\n'
+          '#EXTINF:5.0,\nhttps://gv.example/a1.ts\n#EXT-X-ENDLIST\n';
+      final gz = gzip.encode(utf8.encode(playlist));
+      // Regression (v1.4.5, playlist-audio): compressed bytes fed to a
+      // plain UTF-8 decoder threw FormatException at 0 B. Magic bytes
+      // alone (no header) and an explicit gzip header both decode.
+      expect(decodeTextBody(gz), playlist);
+      expect(decodeTextBody(gz, contentEncoding: 'gzip'), playlist);
+      final parsed = parseHlsSegments(
+        decodeTextBody(gz),
+        baseUrl: 'https://gv.example/audio.m3u8',
+      );
+      expect(parsed.urls.length, 2);
+      expect(parsed.durationSeconds, closeTo(10.0, 0.001));
+      // zlib/deflate body with header.
+      expect(
+        decodeTextBody(zlib.encode(utf8.encode(playlist)),
+            contentEncoding: 'deflate'),
+        playlist,
+      );
+      // Plain UTF-8 (incl. Bengali title + BOM) passes through.
+      expect(decodeTextBody(utf8.encode('বাংলা')), 'বাংলা');
+      expect(decodeTextBody(utf8.encode('\uFEFF#EXTM3U')), '#EXTM3U');
+      // Malformed bytes are tolerated, never a FormatException.
+      expect(() => decodeTextBody([0x8b, 0x0f, 0x80, 0x23]), returnsNormally);
+      // Brotli is named, not silently garbled (identity is requested on
+      // every fetch, so this should not occur in practice).
+      expect(
+        () => decodeTextBody([0x8b, 0x0f], contentEncoding: 'br'),
+        throwsA(isA<FormatException>()
+            .having((e) => e.message, 'message', contains('brotli'))),
+      );
+    });
     test('parseGenericHtml finds mp4/m3u8', () {
       const html = '<video src="https://cdn.example/a.mp4"></video>'
           '<script>var u="https://cdn.example/b.m3u8?tok=1";</script>';
