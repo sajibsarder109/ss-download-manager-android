@@ -249,6 +249,7 @@ class MuxResult {
   final int audioChannels;
   final int adtsStripped;
   final bool videoPtsFallback;
+  final bool fastMux;
   final String? error;
   const MuxResult({
     required this.success,
@@ -263,6 +264,7 @@ class MuxResult {
     this.audioChannels = 0,
     this.adtsStripped = 0,
     this.videoPtsFallback = false,
+    this.fastMux = false,
     this.error,
   });
   bool get hasAudio {
@@ -287,7 +289,8 @@ class MuxResult {
         : 0;
     final fps = fpsValue >= 10
         ? ' • video ${fpsValue}fps${videoPtsFallback ? ' (pts-fallback)' : ''}'
-        : '';
+              '${fastMux ? ' • fast' : ''}'
+        : (fastMux ? ' • fast' : '');
     return 'audio $audioSamples samples/${seconds}s$rate$fps';
   }
 }
@@ -309,6 +312,7 @@ MuxResult parseMuxResult(Object? raw) {
       audioChannels: field('audioChannels'),
       adtsStripped: field('adtsStripped'),
       videoPtsFallback: raw['videoPtsFallback'] == true,
+      fastMux: raw['fastMux'] == true,
       error: raw['error']?.toString(),
     );
   }
@@ -414,17 +418,49 @@ class _ParallelStalled implements Exception {
   const _ParallelStalled();
 }
 
-/// HLS segment workers: SEQUENTIAL (1) by default — parallel segment
-/// fetches stalled real downloads at 0 B on the user's network
-/// (v1.4.2/v1.4.3), while sequential HLS (v1.4.1) downloaded fine.
-/// Parallel is opt-in via the experimental Settings toggle and is then
-/// bounded by the connections setting (max 6). Video+audio streams still
-/// run concurrently either way.
+/// HLS segment workers. Parallel-by-default since v1.5.0 (user asked
+/// for maximum network speed), but bounded and self-healing because
+/// unbounded parallel fetches stalled real downloads at 0 B in
+/// v1.4.2/v1.4.3:
+///  - total concurrency across video+audio is capped (connections
+///    setting, max 6; the experimental toggle raises the cap to 8),
+///  - a parallel stream that gets no bytes for 20 s, stalls for 30 s
+///    mid-stream, or keeps hitting 403s aborts and retries the same
+///    stream sequentially, keeping completed segment files,
+///  - per-segment stall timeout (30 s), retry and playlist-refresh
+///    caps are unchanged, as are the speed limiter and Wi-Fi-only.
+int hlsWorkerBudget({
+  required bool parallelEnabled,
+  required int connections,
+}) =>
+    connections.clamp(1, parallelEnabled ? 8 : 6).toInt();
+
+/// Split the total worker budget across concurrent streams (video
+/// first: it carries most bytes). One stream gets the whole budget.
+List<int> hlsWorkerSplit({
+  required bool parallelEnabled,
+  required int connections,
+  required int streamCount,
+}) {
+  final budget = hlsWorkerBudget(
+    parallelEnabled: parallelEnabled,
+    connections: connections,
+  );
+  if (streamCount <= 1) return [budget];
+  final first = (budget + 1) ~/ 2;
+  final rest = budget - first;
+  return [first, rest < 1 ? 1 : rest];
+}
+
 int hlsWorkerCount({
   required bool parallelEnabled,
   required int connections,
 }) =>
-    parallelEnabled ? connections.clamp(1, 6).toInt() : 1;
+    hlsWorkerSplit(
+      parallelEnabled: parallelEnabled,
+      connections: connections,
+      streamCount: 1,
+    ).first;
 
 /// Bilingual error shown when a download receives no bytes at all within
 /// the hard timeout; the item stays resumable instead of hanging at 0 B.
@@ -699,7 +735,7 @@ const Map<String, Map<String, String>> kStrings = {
     'connecting': 'Connecting…',
     'parallelSegments': 'Parallel segments (experimental)',
     'parallelSegmentsHint':
-        'Download HLS segments in parallel. May stall on some networks; off is recommended.',
+        'Extra parallel HLS segments (up to 8 connections). Downloads already use parallel segments with automatic sequential fallback; this only raises the cap.',
   },
   'bn': {
     'appTitle': 'SS Download Manager',
@@ -782,7 +818,7 @@ const Map<String, Map<String, String>> kStrings = {
     'connecting': 'সংযোগ হচ্ছে…',
     'parallelSegments': 'Parallel segments (পরীক্ষামূলক)',
     'parallelSegmentsHint':
-        'HLS segment একসাথে নামাবে। কিছু network-এ আটকাতে পারে; বন্ধ রাখাই ভালো।',
+        'আরও বেশি parallel HLS segment (সর্বোচ্চ 8 connection)। Download এমনিতেই parallel হয়, আটকালে নিজে sequential-এ ফিরে যায়; এটা শুধু cap বাড়ায়।',
   },
 };
 
@@ -2005,6 +2041,50 @@ class DownloadManager extends ChangeNotifier {
   /// "completed but no sound" bug: the mux error was swallowed, the
   /// video-only fallback renamed the part, and the error note was hidden
   /// behind the Completed status).
+  /// Ordered part files for one mux input stream: the concatenated
+  /// part file, or (paired-audio HLS, concat skipped) the prefix part
+  /// file when it holds bytes plus the segment files in index order.
+  /// The platform muxer reads them as one virtual stream.
+  Future<List<String>> _muxPartPaths(
+    DownloadItem item, {
+    required bool audioStream,
+  }) async {
+    final part = audioStream ? _audioPartFile(item) : _partFile(item);
+    final segDir = _hlsSegDir(item, audioStream: audioStream);
+    final segs = <int, String>{};
+    if (await segDir.exists()) {
+      await for (final e in segDir.list()) {
+        if (e is File) {
+          final idx = hlsSegmentIndex(e.path.split('/').last);
+          if (idx != null) segs[idx] = e.path;
+        }
+      }
+    }
+    if (segs.isEmpty) return [part.path];
+    final indices = segs.keys.toList()..sort();
+    return [
+      if (await safeFileLength(part) > 0) part.path,
+      for (final i in indices) segs[i]!,
+    ];
+  }
+
+  Future<int> _partsTotalBytes(List<String> paths) async {
+    var total = 0;
+    for (final path in paths) {
+      total += await safeFileLength(File(path));
+    }
+    return total;
+  }
+
+  Future<void> _deleteMuxParts(DownloadItem item) async {
+    for (final audioStream in [false, true]) {
+      final part = audioStream ? _audioPartFile(item) : _partFile(item);
+      if (await part.exists()) await part.delete();
+      final segDir = _hlsSegDir(item, audioStream: audioStream);
+      if (await segDir.exists()) await segDir.delete(recursive: true);
+    }
+  }
+
   Future<void> _muxOrFail(
     DownloadItem item,
     File part,
@@ -2013,15 +2093,21 @@ class DownloadManager extends ChangeNotifier {
   }) async {
     final audioPart = _audioPartFile(item);
     // Already finalized (e.g. resumed after mux): output exists, parts gone.
-    if (!await part.exists() && await safeFileLength(File(finalPath)) > 0) {
-      if (await audioPart.exists()) await audioPart.delete();
+    if (await _partsTotalBytes(
+          await _muxPartPaths(item, audioStream: false),
+        ) <=
+            0 &&
+        await safeFileLength(File(finalPath)) > 0) {
+      await _deleteMuxParts(item);
       return;
     }
     for (var attempt = 0; attempt < 2; attempt++) {
       MuxResult result;
-      if (await safeFileLength(part) <= 0) {
+      final videoParts = await _muxPartPaths(item, audioStream: false);
+      final audioParts = await _muxPartPaths(item, audioStream: true);
+      if (await _partsTotalBytes(videoParts) <= 0) {
         result = const MuxResult(success: false, error: 'Video part missing');
-      } else if (await safeFileLength(audioPart) <= 0) {
+      } else if (await _partsTotalBytes(audioParts) <= 0) {
         result = const MuxResult(success: false, error: 'Audio part missing');
       } else {
         // Show finalize progress instead of stale 100% download progress.
@@ -2038,6 +2124,8 @@ class DownloadManager extends ChangeNotifier {
               'id': item.id,
               'video': part.path,
               'audio': audioPart.path,
+              'videoParts': videoParts,
+              'audioParts': audioParts,
               'output': finalPath,
             }),
           );
@@ -2048,8 +2136,7 @@ class DownloadManager extends ChangeNotifier {
           item.mergePercent = -1;
         }
         if (result.hasAudio && await safeFileLength(File(finalPath)) > 0) {
-          if (await part.exists()) await part.delete();
-          if (await audioPart.exists()) await audioPart.delete();
+          await _deleteMuxParts(item);
           item.error = null;
           // Audio proof stays on the diagnostic line after Completed, so
           // a screenshot shows samples/span/rate, not just "done".
@@ -2088,7 +2175,8 @@ class DownloadManager extends ChangeNotifier {
       // Include audio part size + segment count so a screenshot
       // distinguishes a truncated audio download (small part) from an
       // extractor stopping early on a full-size part.
-      final audioPartBytes = await safeFileLength(audioPart);
+      final audioPartBytes =
+          await _partsTotalBytes(await _muxPartPaths(item, audioStream: true));
       final detail = '${cleanMuxDetail(result.error)} '
           '[audio part ${formatBytes(audioPartBytes)}, '
           '${item.hlsAudioSegDone} segs]';
@@ -2099,6 +2187,10 @@ class DownloadManager extends ChangeNotifier {
       notifyListeners();
       if (attempt == 0) {
         if (await audioPart.exists()) await audioPart.delete();
+        final audioSegDir = _hlsSegDir(item, audioStream: true);
+        if (await audioSegDir.exists()) {
+          await audioSegDir.delete(recursive: true);
+        }
         item.audioDownloaded = 0;
         if (item.isHls) {
           item.hlsAudioSegDone = 0;
@@ -2172,9 +2264,26 @@ class DownloadManager extends ChangeNotifier {
       // Video and audio streams download concurrently (each with its own
       // parallel segment workers), then mux. This is the 1DM-style speed
       // path: neither stream waits for the other.
+      final split = hlsWorkerSplit(
+        parallelEnabled: parallelSegments,
+        connections: item.connections,
+        streamCount: 2,
+      );
       await Future.wait([
-        _downloadHlsStream(item, client, audioStream: false),
-        _downloadHlsStream(item, client, audioStream: true),
+        _downloadHlsStream(
+          item,
+          client,
+          audioStream: false,
+          workerCount: split[0],
+          skipConcat: true,
+        ),
+        _downloadHlsStream(
+          item,
+          client,
+          audioStream: true,
+          workerCount: split[1],
+          skipConcat: true,
+        ),
       ]);
       if (item.pauseRequested) throw const _Paused();
       item.videoBytes = item.segments.fold(0, (a, s) => a + s.downloaded);
@@ -2184,8 +2293,12 @@ class DownloadManager extends ChangeNotifier {
         item,
         part,
         finalPath,
-        redownloadAudio: () =>
-            _downloadHlsStream(item, client, audioStream: true),
+        redownloadAudio: () => _downloadHlsStream(
+          item,
+          client,
+          audioStream: true,
+          skipConcat: true,
+        ),
       );
       await _finishCompleted(item, finalPath);
       return;
@@ -2332,6 +2445,8 @@ class DownloadManager extends ChangeNotifier {
     HttpClient client, {
     required bool audioStream,
     bool sequentialFallback = false,
+    int? workerCount,
+    bool skipConcat = false,
   }) async {
     final file = audioStream ? _audioPartFile(item) : _partFile(item);
     final segDir = _hlsSegDir(item, audioStream: audioStream);
@@ -2490,10 +2605,11 @@ class DownloadManager extends ChangeNotifier {
 
     final workers = sequentialFallback
         ? 1
-        : hlsWorkerCount(
-            parallelEnabled: parallelSegments,
-            connections: item.connections,
-          );
+        : (workerCount ??
+            hlsWorkerCount(
+              parallelEnabled: parallelSegments,
+              connections: item.connections,
+            ));
     // Watchdog: PARALLEL mode (experimental toggle on) that yields zero
     // bytes in 20 s (e.g. 403-refresh loop) aborts and retries
     // sequentially. Sequential mode is covered by the 30 s zero-byte
@@ -2501,11 +2617,16 @@ class DownloadManager extends ChangeNotifier {
     var bytesReceived = 0;
     var parallelAborted = false;
     final streamStarted = DateTime.now();
+    var lastByteAt = streamStarted;
     Timer? watchdog;
     if (workers > 1 && todo.isNotEmpty) {
       watchdog = Timer.periodic(const Duration(seconds: 2), (_) {
-        if (bytesReceived == 0 &&
-            DateTime.now().difference(streamStarted).inSeconds >= 20) {
+        final now = DateTime.now();
+        final noBytesYet = bytesReceived == 0 &&
+            now.difference(streamStarted).inSeconds >= 20;
+        final stalledMidStream = bytesReceived > 0 &&
+            now.difference(lastByteAt).inSeconds >= 30;
+        if (noBytesYet || stalledMidStream) {
           parallelAborted = true;
           try {
             client.close(force: true);
@@ -2560,6 +2681,7 @@ class DownloadManager extends ChangeNotifier {
               sink.add(chunk);
               written += chunk.length;
               bytesReceived += chunk.length;
+              lastByteAt = DateTime.now();
               _noteBytesReceived(item, chunk.length);
               setStreamBytes(streamBytes() + chunk.length);
             }
@@ -2605,6 +2727,13 @@ class DownloadManager extends ChangeNotifier {
             // workers) and retry at the same index. No low cap
             // (multi-GB safe), backoff capped at 30 s.
             refreshes++;
+            if (workers > 1 && refreshes > 2) {
+              // Parallel mode keeps getting refused: fall back to
+              // sequential now (completed segments are kept) instead
+              // of burning the full retry budget at 0 B.
+              parallelAborted = true;
+              throw const _ParallelStalled();
+            }
             final backoffMs = min(30000, 500 << min(refreshes, 6));
             await Future.delayed(Duration(milliseconds: backoffMs));
             if (item.pauseRequested) throw const _Paused();
@@ -2638,23 +2767,27 @@ class DownloadManager extends ChangeNotifier {
         if (item.pauseRequested) throw const _Paused();
         await fetchSegment(index);
       });
-    } on _ParallelStalled {
+    } catch (e) {
+      final parallelFailure = workers > 1 &&
+          !sequentialFallback &&
+          !item.pauseRequested &&
+          !item.stallTimeoutRequested &&
+          (e is _ParallelStalled || e is HttpException);
+      if (!parallelFailure) rethrow;
       watchdog?.cancel();
       _throwIfStalled(item);
       item.error = 'Parallel download stalled; switched to sequential. / '
           'Parallel download আটকে গেছে; sequential-এ বদলে দেওয়া হয়েছে।';
-      // Sequential retry gets its own zero-byte window and Connecting
-      // phase (the parallel attempt may have eaten most of the first).
       if (item.bytesReceivedThisRun == 0) item.phase = 'connecting';
       _armZeroByteWatchdog(item);
       persist();
       notifyListeners();
-      // Old client was force-closed by the watchdog; use a fresh one.
       await _downloadHlsStream(
         item,
         _newClient(item),
         audioStream: audioStream,
         sequentialFallback: true,
+        skipConcat: skipConcat,
       );
       return;
     } finally {
@@ -2665,7 +2798,10 @@ class DownloadManager extends ChangeNotifier {
     // Concatenate prefix + segment files in order into the part file via
     // a temp file + rename, so a kill mid-concat simply re-concatenates
     // on resume (segment files are only deleted after the rename).
-    if (todo.isNotEmpty || existingSegs.isNotEmpty) {
+    // Skipped when the muxer will read the segment files directly
+    // (paired-audio HLS): that removes one full read+write of the
+    // whole file from the merge wait.
+    if (!skipConcat && (todo.isNotEmpty || existingSegs.isNotEmpty)) {
       final concatTmp = File('${file.path}.concat.tmp');
       final out = await concatTmp.open(mode: FileMode.write);
       try {
@@ -2712,7 +2848,14 @@ class DownloadManager extends ChangeNotifier {
       if (await segDir.exists()) await segDir.delete(recursive: true);
     }
     // Stream finished: record its actual size.
-    final actual = await safeFileLength(file);
+    var actual = await safeFileLength(file);
+    if (skipConcat && await segDir.exists()) {
+      await for (final e in segDir.list()) {
+        if (e is File && hlsSegmentIndex(e.path.split('/').last) != null) {
+          actual += await safeFileLength(e);
+        }
+      }
+    }
     setDoneCount(segUrls.length);
     setStreamBytes(actual);
     if (audioStream) {
@@ -4475,7 +4618,7 @@ class SettingsPage extends StatelessWidget {
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.info_outline),
-                    title: const Text('SS Download Manager v1.4.9'),
+                    title: const Text('SS Download Manager v1.5.0'),
                     subtitle: Text(manager.t('freeNote')),
                   ),
                 ],
@@ -4886,28 +5029,63 @@ class _BrowserPageState extends State<BrowserPage> {
       });
     }
     final showFab = _isVideoPage || _media.isNotEmpty;
+    // Liquid Glass browser chrome: frosted translucent app bar,
+    // address bar, nav buttons and shortcut chips over the gradient,
+    // matching the rest of the app (the WebView content itself stays
+    // exactly as the site renders it).
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final glassFill = dark
+        ? Colors.white.withValues(alpha: 0.14)
+        : Colors.white.withValues(alpha: 0.55);
+    final glassBorder = dark
+        ? Colors.white.withValues(alpha: 0.28)
+        : Colors.white.withValues(alpha: 0.75);
+    Widget glassIconButton(IconData icon, VoidCallback onPressed) =>
+        Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: IconButton(
+            icon: Icon(icon),
+            onPressed: onPressed,
+            style: IconButton.styleFrom(
+              backgroundColor: glassFill,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(color: glassBorder),
+              ),
+            ),
+          ),
+        );
     return Scaffold(
       appBar: AppBar(
         title: Text(manager.t('browser')),
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        flexibleSpace: ClipRect(
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: dark
+                    ? Colors.white.withValues(alpha: 0.07)
+                    : Colors.white.withValues(alpha: 0.35),
+                border: Border(
+                  bottom: BorderSide(color: glassBorder),
+                ),
+              ),
+            ),
+          ),
+        ),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.arrow_back),
-            onPressed: () async {
-              if (await _controller.canGoBack()) _controller.goBack();
-            },
-          ),
-          IconButton(
-            icon: const Icon(Icons.arrow_forward),
-            onPressed: () async {
-              if (await _controller.canGoForward()) {
-                _controller.goForward();
-              }
-            },
-          ),
-          IconButton(
-            icon: const Icon(Icons.refresh),
-            onPressed: () => _controller.reload(),
-          ),
+          glassIconButton(Icons.arrow_back, () async {
+            if (await _controller.canGoBack()) _controller.goBack();
+          }),
+          glassIconButton(Icons.arrow_forward, () async {
+            if (await _controller.canGoForward()) {
+              _controller.goForward();
+            }
+          }),
+          glassIconButton(Icons.refresh, () => _controller.reload()),
         ],
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(88),
@@ -4915,20 +5093,42 @@ class _BrowserPageState extends State<BrowserPage> {
             children: [
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: TextField(
-                  controller: _address,
-                  keyboardType: TextInputType.url,
-                  textInputAction: TextInputAction.go,
-                  onSubmitted: _go,
-                  decoration: InputDecoration(
-                    hintText: 'Search or enter URL',
-                    prefixIcon: const Icon(Icons.lock_outline, size: 18),
-                    suffixIcon: IconButton(
-                      icon: const Icon(Icons.arrow_forward),
-                      onPressed: () => _go(_address.text),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                    child: TextField(
+                      controller: _address,
+                      keyboardType: TextInputType.url,
+                      textInputAction: TextInputAction.go,
+                      onSubmitted: _go,
+                      decoration: InputDecoration(
+                        hintText: 'Search or enter URL',
+                        prefixIcon: const Icon(Icons.lock_outline, size: 18),
+                        suffixIcon: IconButton(
+                          icon: const Icon(Icons.arrow_forward),
+                          onPressed: () => _go(_address.text),
+                        ),
+                        isDense: true,
+                        filled: true,
+                        fillColor: glassFill,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(16),
+                          borderSide: BorderSide(color: glassBorder),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(16),
+                          borderSide: BorderSide(color: glassBorder),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(16),
+                          borderSide: BorderSide(
+                            color: Theme.of(context).colorScheme.primary,
+                            width: 1.5,
+                          ),
+                        ),
+                      ),
                     ),
-                    isDense: true,
-                    filled: true,
                   ),
                 ),
               ),
@@ -4949,6 +5149,11 @@ class _BrowserPageState extends State<BrowserPage> {
                         padding: const EdgeInsets.only(right: 8),
                         child: ActionChip(
                           label: Text(label),
+                          backgroundColor: glassFill,
+                          side: BorderSide(color: glassBorder),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
                           onPressed: () =>
                               _controller.loadRequest(Uri.parse(url)),
                         ),
