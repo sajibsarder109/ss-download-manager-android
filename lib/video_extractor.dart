@@ -139,6 +139,76 @@ class VideoExtractException implements Exception {
   String toString() => message;
 }
 
+/// Ask the server for an uncompressed body on [req].
+///
+/// Dart's HttpClient only advertises `Accept-Encoding: gzip` (and only
+/// auto-uncompresses) when autoUncompress is on. The download engine turns
+/// it off for exact media byte counts, so its requests carried NO
+/// Accept-Encoding at all — and with an Apple (VISIONOS/IOS) user agent,
+/// googlevideo then answered HLS playlist requests with a compressed body
+/// (brotli/gzip) that was fed straight into a UTF-8 decoder:
+/// "FormatException: Unexpected extension byte (at offset 0)" at
+/// playlist-audio, 0 B downloaded. Explicit `identity` on every request
+/// (text and media alike) stops the server choosing an encoding Dart
+/// cannot decode, and keeps Range/byte counts exact.
+void applyIdentityEncoding(HttpClientRequest req) {
+  req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+}
+
+/// Decode a TEXT response body (HLS playlist, InnerTube JSON, HTML) from
+/// raw [bytes], honouring [contentEncoding] and magic bytes in case a
+/// server compresses despite the identity request above. Gzip (1f 8b)
+/// and zlib/deflate bodies are decompressed; plain bodies are UTF-8
+/// decoded tolerantly (malformed bytes become U+FFFD instead of throwing
+/// FormatException and killing the download). Brotli cannot be decoded
+/// by dart:io, so it fails with a named, diagnosable error rather than
+/// garbage text. Pure/testable.
+String decodeTextBody(List<int> bytes, {String? contentEncoding}) {
+  final encoding = (contentEncoding ?? '').toLowerCase();
+  var data = bytes;
+  final isGzip = data.length >= 2 && data[0] == 0x1f && data[1] == 0x8b;
+  if (isGzip || encoding.contains('gzip') || encoding.contains('x-gzip')) {
+    try {
+      data = gzip.decode(data);
+    } catch (_) {
+      // Header/magic said gzip but the body is truncated/corrupt (or was
+      // already uncompressed upstream): fall through to tolerant
+      // decoding so parsing fails on content, not on encoding.
+    }
+  } else if (encoding.contains('deflate') ||
+      (data.length >= 2 &&
+          data[0] == 0x78 &&
+          (data[0] << 8 | data[1]) % 31 == 0)) {
+    try {
+      data = zlib.decode(data);
+    } catch (_) {
+      // As above: tolerant-decode fallback, never an encoding throw.
+    }
+  } else if (encoding.split(',').map((e) => e.trim()).contains('br')) {
+    throw const FormatException(
+      'Server sent brotli (br) encoding, which cannot be decoded; '
+      'identity encoding was requested',
+    );
+  }
+  var text = utf8.decode(data, allowMalformed: true);
+  if (text.startsWith('\uFEFF')) text = text.substring(1);
+  return text;
+}
+
+/// Read a whole TEXT response body through [decodeTextBody]. Use for
+/// every playlist/JSON/HTML fetch; never `transform(utf8.decoder)` a
+/// network body directly (compressed bytes throw FormatException).
+Future<String> readTextBody(HttpClientResponse resp) async {
+  final bytes = <int>[];
+  await for (final chunk in resp) {
+    bytes.addAll(chunk);
+  }
+  return decodeTextBody(
+    bytes,
+    contentEncoding: resp.headers.value(HttpHeaders.contentEncodingHeader),
+  );
+}
+
 /// True when an extractor/playability error is YouTube's sign-in / bot
 /// wall. Pure/testable; used to tell the user to (re-)log in instead of
 /// showing a generic failure.
@@ -258,8 +328,9 @@ Future<void> ensureVisitorData({
     // Unauthenticated on purpose: the default flow must work without
     // login, and a stale session must not poison visitor identity.
     req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+    applyIdentityEncoding(req);
     final resp = await req.close().timeout(timeout);
-    final body = await resp.transform(utf8.decoder).join().timeout(timeout);
+    final body = await readTextBody(resp).timeout(timeout);
     if (resp.statusCode == 200) {
       VideoSession.setVisitorData(parseVisitorData(body));
     }
@@ -833,6 +904,7 @@ Future<VideoInfo> fetchYouTube(String url, {Duration? budget}) async {
                 ),
               )
               .timeout(attemptTimeout());
+          applyIdentityEncoding(req);
           req.headers.contentType = ContentType.json;
           req.headers.set('X-YouTube-Client-Name', spec['name']! as String);
           req.headers.set(
@@ -868,10 +940,7 @@ Future<VideoInfo> fetchYouTube(String url, {Duration? budget}) async {
             }),
           );
           final resp = await req.close().timeout(attemptTimeout());
-          final body = await resp
-              .transform(utf8.decoder)
-              .join()
-              .timeout(attemptTimeout());
+          final body = await readTextBody(resp).timeout(attemptTimeout());
           if (resp.statusCode != 200) {
             lastError = 'HTTP ${resp.statusCode}';
             continue; // retry IOS, or try the next client
@@ -1116,6 +1185,7 @@ Future<String> _fetchHlsMaster(
     ..userAgent = userAgent;
   try {
     final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
+    applyIdentityEncoding(req);
     final cookies = useCookies ? VideoSession.youtubeCookies : null;
     if (cookies != null) req.headers.set('Cookie', cookies);
     final resp = await req.close().timeout(timeout);
@@ -1128,7 +1198,7 @@ Future<String> _fetchHlsMaster(
         'HLS manifest request failed (HTTP ${resp.statusCode}).',
       );
     }
-    return await resp.transform(utf8.decoder).join().timeout(timeout);
+    return await readTextBody(resp).timeout(timeout);
   } finally {
     client.close(force: true);
   }
@@ -1246,16 +1316,14 @@ Future<String> _fetchHtml(String url) async {
       HttpHeaders.acceptHeader,
       'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     );
+    applyIdentityEncoding(req);
     final resp = await req.close().timeout(const Duration(seconds: 20));
     if (resp.statusCode >= 400) {
       throw VideoExtractException(
         'Page request failed (HTTP ${resp.statusCode}).',
       );
     }
-    return await resp
-        .transform(utf8.decoder)
-        .join()
-        .timeout(const Duration(seconds: 20));
+    return await readTextBody(resp).timeout(const Duration(seconds: 20));
   } on VideoExtractException {
     rethrow;
   } catch (e) {

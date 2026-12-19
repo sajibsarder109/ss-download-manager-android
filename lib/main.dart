@@ -1343,6 +1343,12 @@ class DownloadManager extends ChangeNotifier {
     String url, {
     DownloadItem? item,
   }) {
+    // ALWAYS identity encoding, cookies or not: this client runs with
+    // autoUncompress=false (exact media byte counts), so without an
+    // explicit Accept-Encoding the server may answer playlist (and even
+    // segment) requests with brotli/gzip bytes Dart cannot UTF-8 decode
+    // or count — the v1.4.5 playlist-audio FormatException at 0 B.
+    applyIdentityEncoding(req);
     if (item != null && !item.useCookiesForMedia) return;
     final cookies = VideoSession.youtubeCookies;
     if (cookies == null) return;
@@ -1378,8 +1384,12 @@ class DownloadManager extends ChangeNotifier {
     final c = HttpClient()
       ..connectionTimeout = const Duration(seconds: 30)
       // Keep connections warm for parallel segment fetches: one client for
-      // the whole download, enough per-host sockets, no gzip work on
-      // already-compressed media segments.
+      // the whole download, enough per-host sockets. autoUncompress stays
+      // off for exact media byte counts; every request instead carries
+      // Accept-Encoding: identity (see _applySessionHeaders) so playlists
+      // and segments are never compressed, and playlist text goes through
+      // readTextBody, which also undoes gzip/deflate if a server ignores
+      // the identity request.
       ..maxConnectionsPerHost = 16
       ..idleTimeout = const Duration(seconds: 60)
       ..autoUncompress = false
@@ -1946,10 +1956,8 @@ class DownloadManager extends ChangeNotifier {
               .catchError((_) {});
           throw HttpException('HTTP $code');
         }
-        final body = await resp
-            .transform(utf8.decoder)
-            .join()
-            .timeout(const Duration(seconds: 15));
+        final body =
+            await readTextBody(resp).timeout(const Duration(seconds: 15));
         final parsed = parseHlsSegments(body, baseUrl: playlistUrl);
         if (parsed.urls.isEmpty) {
           throw const HttpException('HLS playlist has no segments');
