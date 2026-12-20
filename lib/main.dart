@@ -19,6 +19,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import 'update_checker.dart';
 import 'video_extractor.dart';
 
 // ---------------------------------------------------------------------------
@@ -423,7 +424,8 @@ class _ParallelStalled implements Exception {
 /// unbounded parallel fetches stalled real downloads at 0 B in
 /// v1.4.2/v1.4.3:
 ///  - total concurrency across video+audio is capped (connections
-///    setting, max 6; the experimental toggle raises the cap to 8),
+///    setting, max 8 since v1.5.1; the experimental toggle raises
+///    the cap to 12),
 ///  - a parallel stream that gets no bytes for 20 s, stalls for 30 s
 ///    mid-stream, or keeps hitting 403s aborts and retries the same
 ///    stream sequentially, keeping completed segment files,
@@ -433,7 +435,7 @@ int hlsWorkerBudget({
   required bool parallelEnabled,
   required int connections,
 }) =>
-    connections.clamp(1, parallelEnabled ? 8 : 6).toInt();
+    connections.clamp(1, parallelEnabled ? 12 : 8).toInt();
 
 /// Split the total worker budget across concurrent streams (video
 /// first: it carries most bytes). One stream gets the whole budget.
@@ -447,9 +449,11 @@ List<int> hlsWorkerSplit({
     connections: connections,
   );
   if (streamCount <= 1) return [budget];
-  final first = (budget + 1) ~/ 2;
-  final rest = budget - first;
-  return [first, rest < 1 ? 1 : rest];
+  if (budget <= 2) return [1, 1];
+  // Video carries ~90% of bytes: give it most workers (8 -> 6+2,
+  // 6 -> 4+2, 4 -> 3+1) so audio segment latency never starves it.
+  final audio = max(1, (budget / 4).round());
+  return [budget - audio, audio];
 }
 
 int hlsWorkerCount({
@@ -461,6 +465,16 @@ int hlsWorkerCount({
       connections: connections,
       streamCount: 1,
     ).first;
+
+/// Connections an item actually runs with: its creation-time snapshot,
+/// raised to the current setting when the user has since increased it
+/// (v1.5.1 — resuming an old item must not silently keep the old,
+/// slower value). Never lowers a snapshot the user chose higher.
+int effectiveConnections({
+  required int itemConnections,
+  required int currentSetting,
+}) =>
+    max(itemConnections, currentSetting);
 
 /// Bilingual error shown when a download receives no bytes at all within
 /// the hard timeout; the item stays resumable instead of hanging at 0 B.
@@ -726,6 +740,16 @@ const Map<String, Map<String, String>> kStrings = {
     'completedSnack': 'Download completed',
     'wifiBlocked': 'Waiting for Wi-Fi (Wi-Fi only is on)',
     'freeNote': 'Completely free. No serial, no trial, no popups.',
+    'checkUpdates': 'Check for updates',
+    'checkingUpdates': 'Checking for updates…',
+    'upToDate': 'You are on the latest version',
+    'updateAvailable': 'Update available',
+    'updateDownloadInstall': 'Download & install',
+    'updateLater': 'Later',
+    'updateFailed': 'Could not check for updates. Check your connection.',
+    'updateDownloading': 'Downloading update…',
+    'updateInstallPermission':
+        'Allow SSDM to install apps, then tap Download & install again.',
     'ytLogin': 'YouTube login (optional)',
     'ytLoggedIn': 'Logged in — downloads use your YouTube session',
     'ytNotLoggedIn': 'Not logged in (optional — downloads work without login)',
@@ -735,7 +759,7 @@ const Map<String, Map<String, String>> kStrings = {
     'connecting': 'Connecting…',
     'parallelSegments': 'Parallel segments (experimental)',
     'parallelSegmentsHint':
-        'Extra parallel HLS segments (up to 8 connections). Downloads already use parallel segments with automatic sequential fallback; this only raises the cap.',
+        'Extra parallel HLS segments (up to 12 connections). Downloads already use parallel segments (up to 8) with automatic sequential fallback; this only raises the cap.',
   },
   'bn': {
     'appTitle': 'SS Download Manager',
@@ -809,6 +833,16 @@ const Map<String, Map<String, String>> kStrings = {
     'completedSnack': 'ডাউনলোড সম্পূর্ণ',
     'wifiBlocked': 'Wi-Fi-এর অপেক্ষায় (শুধু Wi-Fi চালু আছে)',
     'freeNote': 'সম্পূর্ণ ফ্রি। সিরিয়াল নেই, ট্রায়াল নেই, পপআপ নেই।',
+    'checkUpdates': 'আপডেট চেক করুন',
+    'checkingUpdates': 'আপডেট চেক হচ্ছে…',
+    'upToDate': 'আপনি সর্বশেষ ভার্সনেই আছেন',
+    'updateAvailable': 'নতুন আপডেট আছে',
+    'updateDownloadInstall': 'ডাউনলোড ও ইনস্টল',
+    'updateLater': 'পরে',
+    'updateFailed': 'আপডেট চেক করা যায়নি। নেটওয়ার্ক চেক করুন।',
+    'updateDownloading': 'আপডেট ডাউনলোড হচ্ছে…',
+    'updateInstallPermission':
+        'SSDM-কে অ্যাপ ইনস্টলের অনুমতি দিন, তারপর আবার ডাউনলোড ও ইনস্টল চাপুন।',
     'ytLogin': 'YouTube লগইন (ঐচ্ছিক)',
     'ytLoggedIn': 'লগইন করা আছে — আপনার YouTube session ব্যবহার হবে',
     'ytNotLoggedIn': 'লগইন নেই (ঐচ্ছিক — লগইন ছাড়াই download হয়)',
@@ -818,7 +852,7 @@ const Map<String, Map<String, String>> kStrings = {
     'connecting': 'সংযোগ হচ্ছে…',
     'parallelSegments': 'Parallel segments (পরীক্ষামূলক)',
     'parallelSegmentsHint':
-        'আরও বেশি parallel HLS segment (সর্বোচ্চ 8 connection)। Download এমনিতেই parallel হয়, আটকালে নিজে sequential-এ ফিরে যায়; এটা শুধু cap বাড়ায়।',
+        'আরও বেশি parallel HLS segment (সর্বোচ্চ 12 connection)। Download এমনিতেই parallel হয় (সর্বোচ্চ 8), আটকালে নিজে sequential-এ ফিরে যায়; এটা শুধু cap বাড়ায়।',
   },
 };
 
@@ -903,7 +937,7 @@ class DownloadItem {
     this.savePath,
     this.dirPath,
     required this.createdAt,
-    this.connections = 4,
+    this.connections = 6,
     this.audioUrl,
     this.sourceUrl,
     this.formatHeight,
@@ -1021,7 +1055,7 @@ class DownloadItem {
       savePath: j['savePath'] as String?,
       dirPath: j['dirPath'] as String?,
       createdAt: (j['createdAt'] as num?)?.toInt() ?? 0,
-      connections: (j['connections'] as num?)?.toInt() ?? 4,
+      connections: (j['connections'] as num?)?.toInt() ?? 6,
       audioUrl: j['audioUrl'] as String?,
       sourceUrl: j['sourceUrl'] as String?,
       formatHeight: (j['formatHeight'] as num?)?.toInt(),
@@ -1081,7 +1115,7 @@ class DownloadManager extends ChangeNotifier {
   SharedPreferences? _prefs;
   Directory? saveDir;
 
-  int connections = 4;
+  int connections = 6;
   int maxConcurrent = 2;
   ThemeMode themeMode = ThemeMode.system;
   String language = 'en';
@@ -1125,7 +1159,15 @@ class DownloadManager extends ChangeNotifier {
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
-    connections = _prefs!.getInt('connections') ?? 4;
+    connections = _prefs!.getInt('connections') ?? 6;
+    // One-time v1.5.1 speed bump: installs that still carry the old
+    // default of 4 get raised to 6 once; the user can lower it after
+    // and that choice then sticks.
+    if (!(_prefs!.getBool('connectionsV151') ?? false)) {
+      if (connections < 6) connections = 6;
+      await _prefs!.setInt('connections', connections);
+      await _prefs!.setBool('connectionsV151', true);
+    }
     maxConcurrent = _prefs!.getInt('maxConcurrent') ?? 2;
     limiter.limitKBs = _prefs!.getInt('speedLimitKBs') ?? 0;
     language = _prefs!.getString('language') ?? 'en';
@@ -1498,6 +1540,10 @@ class DownloadManager extends ChangeNotifier {
   void resumeAll() {
     for (final i in items) {
       if (i.status == DlStatus.paused || i.status == DlStatus.failed) {
+        i.connections = effectiveConnections(
+          itemConnections: i.connections,
+          currentSetting: connections,
+        );
         i.pauseRequested = false;
         i.error = null;
         i.status = DlStatus.queued;
@@ -1520,6 +1566,10 @@ class DownloadManager extends ChangeNotifier {
   }
 
   void resume(DownloadItem item) {
+    item.connections = effectiveConnections(
+      itemConnections: item.connections,
+      currentSetting: connections,
+    );
     item.pauseRequested = false;
     item.error = null;
     item.phase = null;
@@ -1841,6 +1891,10 @@ class DownloadManager extends ChangeNotifier {
   }
 
   Future<void> _run(DownloadItem item) async {
+    item.connections = effectiveConnections(
+      itemConnections: item.connections,
+      currentSetting: connections,
+    );
     item.status = DlStatus.downloading;
     item.pauseRequested = false;
     item.error = null;
@@ -2428,9 +2482,9 @@ class DownloadManager extends ChangeNotifier {
   }
 
   /// Download one HLS stream (video, paired audio, or audio-only main
-  /// stream). Segments download SEQUENTIALLY by default (parallel
-  /// workers stalled at 0 B on real networks); parallel workers (up to
-  /// 6, bounded by connections) only with the experimental toggle on. Each segment lands in its own file under
+  /// stream). Segments download in parallel by default (v1.5.0+,
+  /// total cap 8, toggle 12) with watchdog + sequential fallback.
+  /// Each segment lands in its own file under
   /// '<part>.segs' (renamed from .tmp only when complete, so existing
   /// segment files are resume-safe and skipped), then segments are
   /// concatenated in order into the part file with 1 MB copy buffers and
@@ -2636,9 +2690,6 @@ class DownloadManager extends ChangeNotifier {
     }
 
     Future<void> fetchSegment(int index) async {
-      try {
-        await segDir.create(recursive: true);
-      } catch (_) {}
       final tmp = File('${segDir.path}/${hlsSegmentFileName(index)}.tmp');
       final dest = File('${segDir.path}/${hlsSegmentFileName(index)}');
       var attempts = 0;
@@ -2676,8 +2727,11 @@ class DownloadManager extends ChangeNotifier {
               const Duration(seconds: 30),
             )) {
               if (item.pauseRequested) throw const _Paused();
-              await limiter.acquire(chunk.length);
-              if (item.pauseRequested) throw const _Paused();
+              // Unlimited (the default) must not add a per-chunk await.
+              if (limiter.limitKBs > 0) {
+                await limiter.acquire(chunk.length);
+                if (item.pauseRequested) throw const _Paused();
+              }
               sink.add(chunk);
               written += chunk.length;
               bytesReceived += chunk.length;
@@ -2685,7 +2739,8 @@ class DownloadManager extends ChangeNotifier {
               _noteBytesReceived(item, chunk.length);
               setStreamBytes(streamBytes() + chunk.length);
             }
-            await sink.flush();
+            // No flush() before close(): close flushes, and the extra
+            // await was an idle gap between segments for every worker.
           } finally {
             await sink.close();
           }
@@ -2693,7 +2748,7 @@ class DownloadManager extends ChangeNotifier {
             throw const HttpException('Empty HLS segment');
           }
           // Atomic publish: only complete segments exist as seg_<index>.
-          if (await dest.exists()) await dest.delete();
+          // rename replaces any stale dest on Android/POSIX.
           await tmp.rename(dest.path);
           completedBytes += written;
           setDoneCount(doneCount() + 1);
@@ -2762,6 +2817,9 @@ class DownloadManager extends ChangeNotifier {
       }
     }
 
+    try {
+      await segDir.create(recursive: true);
+    } catch (_) {}
     try {
       await runHlsWorkers(todo, workers, (index) async {
         if (item.pauseRequested) throw const _Paused();
@@ -3630,6 +3688,9 @@ class _DownloadsPageState extends State<DownloadsPage>
         }
       } catch (_) {}
       _offerClipboard();
+      // Silent update check, at most once a day; only speaks up when
+      // a newer release actually exists. Never forced.
+      maybeAutoCheckUpdates(context);
     });
   }
 
@@ -4617,8 +4678,16 @@ class SettingsPage extends StatelessWidget {
                   const Divider(),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.system_update),
+                    title: Text(manager.t('checkUpdates')),
+                    subtitle: const Text('v$kAppVersion'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => checkForUpdates(context, manual: true),
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.info_outline),
-                    title: const Text('SS Download Manager v1.5.0'),
+                    title: const Text('SS Download Manager v$kAppVersion'),
                     subtitle: Text(manager.t('freeNote')),
                   ),
                 ],
@@ -4634,6 +4703,191 @@ class SettingsPage extends StatelessWidget {
 // ---------------------------------------------------------------------------
 // Shared flows: video quality picker + torrent hand-off
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// In-app updates (GitHub releases, public repo, no login)
+// ---------------------------------------------------------------------------
+
+/// Auto check on launch: at most once a day, silent when up to date,
+/// offline, or the API fails. Only a real newer release shows a dialog.
+Future<void> maybeAutoCheckUpdates(BuildContext context) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final last = prefs.getInt('lastUpdateCheckMs') ?? 0;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - last < const Duration(days: 1).inMilliseconds) return;
+    await prefs.setInt('lastUpdateCheckMs', now);
+    if (!context.mounted) return;
+    await checkForUpdates(context, manual: false);
+  } catch (_) {
+    // Silent by design.
+  }
+}
+
+Future<void> checkForUpdates(
+  BuildContext context, {
+  required bool manual,
+}) async {
+  void snack(String msg) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  if (manual) snack(manager.t('checkingUpdates'));
+  UpdateInfo info;
+  try {
+    info = await fetchLatestRelease();
+  } catch (_) {
+    if (manual) snack(manager.t('updateFailed'));
+    return;
+  }
+  if (!isNewerVersion(info.version, kAppVersion)) {
+    if (manual) snack('${manager.t('upToDate')} (v$kAppVersion)');
+    return;
+  }
+  if (!context.mounted) return;
+  await showUpdateDialog(context, info);
+}
+
+Future<void> showUpdateDialog(BuildContext context, UpdateInfo info) async {
+  var downloading = false;
+  var progress = -1.0;
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setState) => GlassDialog(
+        icon: const Icon(Icons.system_update, size: 36),
+        title: Text('${manager.t('updateAvailable')}: v${info.version}'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 320),
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('v$kAppVersion → v${info.version}'),
+                if (info.notes.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(info.notes),
+                ],
+                if (downloading) ...[
+                  const SizedBox(height: 16),
+                  LinearProgressIndicator(
+                    value: progress >= 0 ? progress.clamp(0, 1) : null,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    progress >= 0
+                        ? '${manager.t('updateDownloading')} '
+                            '${(progress * 100).round()}%'
+                        : manager.t('updateDownloading'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: downloading ? null : () => Navigator.pop(ctx),
+            child: Text(manager.t('updateLater')),
+          ),
+          FilledButton.icon(
+            icon: const Icon(Icons.download),
+            label: Text(manager.t('updateDownloadInstall')),
+            onPressed: downloading
+                ? null
+                : () async {
+                    setState(() {
+                      downloading = true;
+                      progress = -1;
+                    });
+                    final ok = await downloadAndInstallUpdate(
+                      ctx,
+                      info,
+                      onProgress: (p) {
+                        if (ctx.mounted) setState(() => progress = p);
+                      },
+                    );
+                    if (!ctx.mounted) return;
+                    if (ok) {
+                      Navigator.pop(ctx);
+                    } else {
+                      setState(() => downloading = false);
+                    }
+                  },
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+/// Download the ABI-matched APK and hand it to the Android installer.
+/// Returns false (with a snackbar) on any failure; never throws.
+Future<bool> downloadAndInstallUpdate(
+  BuildContext context,
+  UpdateInfo info, {
+  void Function(double progress)? onProgress,
+}) async {
+  void snack(String msg) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  try {
+    var abis = <String>['arm64-v8a', 'armeabi-v7a', 'x86_64'];
+    try {
+      final raw = await systemChannel.invokeMethod<List>('supportedAbis');
+      if (raw != null && raw.isNotEmpty) {
+        abis = raw.map((e) => e.toString()).toList();
+      }
+    } catch (_) {}
+    final asset = pickApkAsset(
+      info.assets,
+      version: info.version,
+      supportedAbis: abis,
+    );
+    if (asset == null) {
+      snack(manager.t('updateFailed'));
+      return false;
+    }
+    // Install-unknown-apps permission (Android 8+): send the user to
+    // the system toggle first instead of failing inside the installer.
+    var canInstall = true;
+    try {
+      canInstall =
+          await systemChannel.invokeMethod<bool>('canInstallPackages') ??
+              true;
+    } catch (_) {}
+    if (!canInstall) {
+      try {
+        await systemChannel.invokeMethod<bool>('requestInstallPermission');
+      } catch (_) {}
+      snack(manager.t('updateInstallPermission'));
+      return false;
+    }
+    final dir = await getExternalStorageDirectory() ??
+        await getApplicationDocumentsDirectory();
+    final dest = '${dir.path}/${asset.name}';
+    await downloadUpdateApk(asset, dest, onProgress: onProgress);
+    final result = await OpenFilex.open(
+      dest,
+      type: 'application/vnd.android.package-archive',
+    );
+    if (result.type != ResultType.done) {
+      snack('${manager.t('updateFailed')} (${result.message})');
+      return false;
+    }
+    return true;
+  } catch (e) {
+    snack('${manager.t('updateFailed')} ($e)');
+    return false;
+  }
+}
+
 
 Future<void> showTorrentDialog(BuildContext context, String url) async {
   final isMagnet = url.toLowerCase().startsWith('magnet:');
