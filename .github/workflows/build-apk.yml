@@ -173,15 +173,24 @@ jobs:
           SSDM_KEYSTORE_PASSWORD: 4TeN0f8R5Z7xIMj8pQ7BcBiJ
         run: flutter build apk --release --split-per-abi
 
+      - name: Rename APKs (SSDM-v<version>-<abi>.apk)
+        run: |
+          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d+ -f1)
+          cd regen/build/app/outputs/flutter-apk
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            mv "app-$abi-release.apk" "SSDM-v$VERSION-$abi.apk"
+          done
+          ls -lh SSDM-*.apk
+
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
           name: ssdm-release-apks
-          path: regen/build/app/outputs/flutter-apk/app-*-release.apk
+          path: regen/build/app/outputs/flutter-apk/SSDM-*.apk
           if-no-files-found: error
 
       - name: Attach APKs to GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: regen/build/app/outputs/flutter-apk/app-*-release.apk
+          files: regen/build/app/outputs/flutter-apk/SSDM-*.apk
