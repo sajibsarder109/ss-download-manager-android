@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ss_download_manager/main.dart';
+import 'package:ss_download_manager/update_checker.dart';
 import 'package:ss_download_manager/video_extractor.dart';
 
 void main() {
@@ -903,64 +904,91 @@ media.mp4
 
   test('HLS parallel by default, total concurrency capped across streams',
       () {
-    // v1.5.0: user asked for maximum speed. Parallel is the default
-    // but the TOTAL across video+audio is capped, and a stalled or
+    // v1.5.1: default connections 6, total cap 8 across video+audio
+    // (toggle raises to 12), video-heavy split, and a stalled or
     // refused parallel stream falls back to sequential in the engine.
     expect(hlsWorkerCount(parallelEnabled: false, connections: 6), 6);
-    expect(hlsWorkerCount(parallelEnabled: false, connections: 16), 6);
+    expect(hlsWorkerCount(parallelEnabled: false, connections: 16), 8);
     expect(hlsWorkerCount(parallelEnabled: false, connections: 4), 4);
-    expect(hlsWorkerCount(parallelEnabled: true, connections: 16), 8);
+    expect(hlsWorkerCount(parallelEnabled: true, connections: 16), 12);
     expect(hlsWorkerCount(parallelEnabled: true, connections: 1), 1);
     expect(hlsWorkerCount(parallelEnabled: false, connections: 0), 1);
-    // Split across video+audio never exceeds the budget.
+    // Video-heavy split, never above the budget.
     expect(
-      hlsWorkerSplit(
-        parallelEnabled: false,
-        connections: 4,
-        streamCount: 2,
-      ),
-      [2, 2],
+      hlsWorkerSplit(parallelEnabled: false, connections: 8, streamCount: 2),
+      [6, 2],
     );
     expect(
-      hlsWorkerSplit(
-        parallelEnabled: false,
-        connections: 6,
-        streamCount: 2,
-      ),
-      [3, 3],
+      hlsWorkerSplit(parallelEnabled: false, connections: 6, streamCount: 2),
+      [4, 2],
     );
     expect(
-      hlsWorkerSplit(
-        parallelEnabled: false,
-        connections: 16,
-        streamCount: 2,
-      ),
-      [3, 3],
+      hlsWorkerSplit(parallelEnabled: false, connections: 4, streamCount: 2),
+      [3, 1],
     );
     expect(
-      hlsWorkerSplit(
-        parallelEnabled: true,
-        connections: 16,
-        streamCount: 2,
-      ),
-      [4, 4],
+      hlsWorkerSplit(parallelEnabled: false, connections: 16, streamCount: 2),
+      [6, 2],
     );
     expect(
-      hlsWorkerSplit(
-        parallelEnabled: false,
-        connections: 1,
-        streamCount: 2,
-      ),
+      hlsWorkerSplit(parallelEnabled: true, connections: 16, streamCount: 2),
+      [9, 3],
+    );
+    expect(
+      hlsWorkerSplit(parallelEnabled: false, connections: 1, streamCount: 2),
       [1, 1],
     );
     expect(
-      hlsWorkerSplit(
-        parallelEnabled: false,
-        connections: 4,
-        streamCount: 1,
-      ),
-      [4],
+      hlsWorkerSplit(parallelEnabled: false, connections: 6, streamCount: 1),
+      [6],
     );
+    // Resume raises an old snapshot to the current setting, never lowers.
+    expect(effectiveConnections(itemConnections: 4, currentSetting: 6), 6);
+    expect(effectiveConnections(itemConnections: 8, currentSetting: 6), 8);
+    expect(effectiveConnections(itemConnections: 6, currentSetting: 6), 6);
+  });
+
+  test('update version compare + ABI asset pick', () {
+    expect(parseVersion('v1.5.1'), [1, 5, 1]);
+    expect(parseVersion('1.5'), [1, 5, 0]);
+    expect(parseVersion('1.5.1+21'), [1, 5, 1]);
+    expect(parseVersion('junk'), isNull);
+    expect(isNewerVersion('1.5.1', '1.5.0'), isTrue);
+    expect(isNewerVersion('v1.6.0', '1.5.9'), isTrue);
+    expect(isNewerVersion('1.5.0', '1.5.0'), isFalse);
+    expect(isNewerVersion('1.4.9', '1.5.0'), isFalse);
+    expect(isNewerVersion('2.0.0', '1.9.9'), isTrue);
+    expect(kAppVersion, '1.5.1');
+    const assets = [
+      UpdateAsset('SSDM-v1.5.1-armeabi-v7a.apk', 'u1', 1),
+      UpdateAsset('SSDM-v1.5.1-arm64-v8a.apk', 'u2', 2),
+      UpdateAsset('Source code (zip)', 'u3', 3),
+    ];
+    expect(
+      pickApkAsset(assets,
+              version: '1.5.1', supportedAbis: ['arm64-v8a', 'armeabi-v7a'])
+          ?.name,
+      'SSDM-v1.5.1-arm64-v8a.apk',
+    );
+    // Legacy naming fallback for old releases.
+    const legacy = [UpdateAsset('app-arm64-v8a-release.apk', 'u', 1)];
+    expect(
+      pickApkAsset(legacy, version: '1.5.0', supportedAbis: ['arm64-v8a'])
+          ?.name,
+      'app-arm64-v8a-release.apk',
+    );
+    expect(
+      pickApkAsset(const [], version: '1.5.1', supportedAbis: ['arm64-v8a']),
+      isNull,
+    );
+    final info = parseLatestRelease(
+      '{"tag_name":"v1.5.1","body":"notes","assets":'
+      '[{"name":"SSDM-v1.5.1-arm64-v8a.apk",'
+      '"browser_download_url":"https://x/y.apk","size":123}]}',
+    );
+    expect(info?.version, '1.5.1');
+    expect(info?.assets.single.sizeBytes, 123);
+    expect(parseLatestRelease('not json'), isNull);
   });
 
   test('parseMuxResult fastMux flag shows in audio diagnostic', () {
