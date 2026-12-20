@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.StatFs
+import android.provider.Settings
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -87,6 +88,36 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "isWifi" -> result.success(isWifiConnected())
+                    // In-app updates: ABI choice + install permission.
+                    "supportedAbis" ->
+                        result.success(Build.SUPPORTED_ABIS.toList())
+                    "canInstallPackages" -> result.success(
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            packageManager.canRequestPackageInstalls()
+                        } else {
+                            true
+                        }
+                    )
+                    "requestInstallPermission" -> {
+                        try {
+                            if (Build.VERSION.SDK_INT >=
+                                Build.VERSION_CODES.O
+                            ) {
+                                val intent = Intent(
+                                    Settings
+                                        .ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:$packageName")
+                                )
+                                intent.addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK
+                                )
+                                startActivity(intent)
+                            }
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
                     "getCookies" -> {
                         val url = call.argument<String>("url")
                         result.success(
