@@ -32,8 +32,12 @@ scratch with original code. No serial, no trial, no popups.
   torrent app (native torrent engine is on the roadmap)
 - Material 3 UI, Light/Dark/System theme, **English / বাংলা** interface
 - Properties with SHA-256, copy URL, open file, delete with/without file
-- Downloads saved to the app's external storage folder (`SSDM`, renameable
-  in Settings)
+- **Completed downloads are saved to public `Download/SSDM`** (via
+  MediaStore), so every app — gallery, file manager, SS Player, any video
+  player — can see and play them. Older completed files are moved there
+  automatically on first launch after updating; if saving fails (e.g. no
+  free space for the copy) the file stays in the app folder, the item shows
+  why, and tapping it retries
 
 ## Install
 
