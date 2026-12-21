@@ -902,8 +902,7 @@ media.mp4
     });
   });
 
-  test('HLS parallel by default, total concurrency capped across streams',
-      () {
+  test('HLS parallel by default, total concurrency capped across streams', () {
     // v1.5.1: default connections 6, total cap 8 across video+audio
     // (toggle raises to 12), video-heavy split, and a stalled or
     // refused parallel stream falls back to sequential in the engine.
@@ -958,7 +957,7 @@ media.mp4
     expect(isNewerVersion('1.5.0', '1.5.0'), isFalse);
     expect(isNewerVersion('1.4.9', '1.5.0'), isFalse);
     expect(isNewerVersion('2.0.0', '1.9.9'), isTrue);
-    expect(kAppVersion, '1.5.1');
+    expect(kAppVersion, '1.5.2');
     const assets = [
       UpdateAsset('SSDM-v1.5.1-armeabi-v7a.apk', 'u1', 1),
       UpdateAsset('SSDM-v1.5.1-arm64-v8a.apk', 'u2', 2),
@@ -966,8 +965,7 @@ media.mp4
     ];
     expect(
       pickApkAsset(assets,
-              version: '1.5.1', supportedAbis: ['arm64-v8a', 'armeabi-v7a'])
-          ?.name,
+          version: '1.5.1', supportedAbis: ['arm64-v8a', 'armeabi-v7a'])?.name,
       'SSDM-v1.5.1-arm64-v8a.apk',
     );
     // Legacy naming fallback for old releases.
@@ -1174,6 +1172,166 @@ media.mp4
       expect(round.diagnosticLine, item.diagnosticLine);
       expect(round.urlFetchedAt, 12345);
       expect(round.extractorSource, 'IOS');
+    });
+  });
+
+  group('publishing to Download/SSDM (v1.5.2)', () {
+    test('mimeTypeForFile by extension, case/path-insensitive', () {
+      expect(mimeTypeForFile('movie.mp4'), 'video/mp4');
+      expect(mimeTypeForFile('MOVIE.MP4'), 'video/mp4');
+      expect(mimeTypeForFile('/x/y/movie (1).mkv'), 'video/x-matroska');
+      expect(mimeTypeForFile('clip.webm'), 'video/webm');
+      expect(mimeTypeForFile('clip.ts'), 'video/mp2t');
+      expect(mimeTypeForFile('song.m4a'), 'audio/mp4');
+      expect(mimeTypeForFile('song.mp3'), 'audio/mpeg');
+      expect(mimeTypeForFile('photo.JPG'), 'image/jpeg');
+      expect(mimeTypeForFile('doc.pdf'), 'application/pdf');
+      expect(
+        mimeTypeForFile('app.apk'),
+        'application/vnd.android.package-archive',
+      );
+      expect(mimeTypeForFile('archive.zip'), 'application/zip');
+      expect(mimeTypeForFile('download.bin'), 'application/octet-stream');
+      expect(mimeTypeForFile('noext'), 'application/octet-stream');
+      expect(mimeTypeForFile('.hidden'), 'application/octet-stream');
+      expect(mimeTypeForFile('trailing.'), 'application/octet-stream');
+    });
+
+    test('publish plan: Downloads collection, video visible to players', () {
+      // Video goes to MediaStore.Downloads under Download/SSDM with a
+      // video/* MIME, which is what makes MediaStore.Video queries
+      // (SS Player library) list it; MediaStore.Video itself would
+      // reject the Download/ relative path.
+      final video = publishPlanForFile('movie.mp4');
+      expect(video.collection, 'downloads');
+      expect(video.relativePath, 'Download/SSDM');
+      expect(video.mimeType, 'video/mp4');
+      expect(video.library, 'video');
+      expect(publishPlanForFile('song.m4a').library, 'audio');
+      expect(publishPlanForFile('photo.png').library, 'images');
+      expect(publishPlanForFile('doc.pdf').library, isNull);
+      expect(publishPlanForFile('app.apk').relativePath, kPublicRelativePath);
+      expect(mediaLibraryForFile('movie.mkv'), 'video');
+    });
+
+    test('publicDisplayPath joins folder + actual name only', () {
+      expect(publicDisplayPath('movie.mp4'), 'Download/SSDM/movie.mp4');
+      expect(
+        publicDisplayPath('movie (1).mp4'),
+        'Download/SSDM/movie (1).mp4',
+      );
+      expect(publicDisplayPath('/etc/movie.mp4'), 'Download/SSDM/movie.mp4');
+    });
+
+    test('parsePublishResult requires a URI for success', () {
+      final ok = parsePublishResult({
+        'success': true,
+        'uri': 'content://media/external/downloads/42',
+        'fileName': 'movie (1).mp4',
+        'displayPath': 'Download/SSDM/movie (1).mp4',
+        'sizeBytes': 1234,
+      });
+      expect(ok.success, isTrue);
+      expect(ok.uri, 'content://media/external/downloads/42');
+      expect(ok.displayPath, 'Download/SSDM/movie (1).mp4');
+      expect(ok.sizeBytes, 1234);
+      // Display path derived from the actual name when absent.
+      final derived = parsePublishResult({
+        'success': true,
+        'uri': 'content://media/external/downloads/43',
+        'fileName': 'a.mp4',
+      });
+      expect(derived.displayPath, 'Download/SSDM/a.mp4');
+      // Success without a URI is failure: app-dir copy must be kept.
+      final noUri = parsePublishResult({'success': true});
+      expect(noUri.success, isFalse);
+      expect(noUri.error, isNotNull);
+      final failed = parsePublishResult({
+        'success': false,
+        'error': 'No space left on device',
+      });
+      expect(failed.success, isFalse);
+      expect(failed.error, 'No space left on device');
+      expect(parsePublishResult(null).success, isFalse);
+      expect(parsePublishResult(true).success, isFalse);
+    });
+
+    test('needsPublish only for completed, unpublished, local file', () {
+      expect(
+        needsPublish(
+            completed: true, publishedUri: null, localPath: '/x/a.mp4'),
+        isTrue,
+      );
+      expect(
+        needsPublish(
+          completed: true,
+          publishedUri: 'content://media/external/downloads/1',
+          localPath: '/x/a.mp4',
+        ),
+        isFalse,
+      );
+      expect(
+        needsPublish(
+            completed: false, publishedUri: null, localPath: '/x/a.mp4'),
+        isFalse,
+      );
+      expect(
+        needsPublish(completed: true, publishedUri: '', localPath: '/x/a.mp4'),
+        isTrue,
+      );
+      expect(
+        needsPublish(completed: true, publishedUri: null, localPath: null),
+        isFalse,
+      );
+    });
+
+    test('published fields persist; old items need publishing', () {
+      final old = DownloadItem(
+        id: 'old',
+        url: 'https://example.com/v.mp4',
+        fileName: 'v.mp4',
+        createdAt: 0,
+        status: DlStatus.completed,
+        savePath: '/data/files/SSDM/v.mp4',
+      );
+      // Pre-v1.5.2 completed item: migration candidate, source is the
+      // legacy savePath.
+      expect(old.isPublished, isFalse);
+      expect(old.needsPublishing, isTrue);
+      expect(old.localFilePath, '/data/files/SSDM/v.mp4');
+
+      final item = DownloadItem(
+        id: 'p',
+        url: 'https://example.com/v.mp4',
+        fileName: 'v.mp4',
+        createdAt: 0,
+        status: DlStatus.completed,
+        savePath: 'Download/SSDM/v.mp4',
+        publishedUri: 'content://media/external/downloads/42',
+        publishedPath: 'Download/SSDM/v.mp4',
+        publishError: null,
+      );
+      final round = DownloadItem.fromJson(item.toJson());
+      expect(round.isPublished, isTrue);
+      expect(round.needsPublishing, isFalse);
+      expect(round.publishedUri, item.publishedUri);
+      expect(round.publishedPath, 'Download/SSDM/v.mp4');
+      expect(round.localPath, isNull);
+      expect(round.localFilePath, isNull);
+
+      final failed = DownloadItem(
+        id: 'f',
+        url: 'https://example.com/v.mp4',
+        fileName: 'v.mp4',
+        createdAt: 0,
+        status: DlStatus.completed,
+        savePath: '/data/files/SSDM/v.mp4',
+        localPath: '/data/files/SSDM/v.mp4',
+        publishError: 'No space left on device',
+      );
+      final failedRound = DownloadItem.fromJson(failed.toJson());
+      expect(failedRound.needsPublishing, isTrue);
+      expect(failedRound.publishError, 'No space left on device');
     });
   });
 }
