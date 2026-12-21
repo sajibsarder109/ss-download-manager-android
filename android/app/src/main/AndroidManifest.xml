@@ -8,6 +8,10 @@
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <!-- In-app updates: hand the downloaded APK to the installer -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <!-- Publishing completed files to public Download/SSDM on API <29
+         (API 29+ uses MediaStore and needs no storage permission) -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28"/>
 
     <application
         android:label="SS Download Manager"
