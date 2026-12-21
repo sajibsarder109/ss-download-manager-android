@@ -290,7 +290,7 @@ class MuxResult {
         : 0;
     final fps = fpsValue >= 10
         ? ' • video ${fpsValue}fps${videoPtsFallback ? ' (pts-fallback)' : ''}'
-              '${fastMux ? ' • fast' : ''}'
+            '${fastMux ? ' • fast' : ''}'
         : (fastMux ? ' • fast' : '');
     return 'audio $audioSamples samples/${seconds}s$rate$fps';
   }
@@ -588,6 +588,204 @@ String categoryForFile(String fileName) {
   return 'Other';
 }
 
+// ---------------------------------------------------------------------------
+// Publishing completed files to public storage (v1.5.2)
+//
+// Completed files used to live only in the app-specific external dir
+// (.../Android/data/<pkg>/files/SSDM), which MediaStore does not index:
+// galleries and other players (incl. SS Player, which lists
+// MediaStore.Video) never saw them, so a download was playable only
+// from inside SSDM. Now every completed file is stream-copied into the
+// public Download/SSDM folder through MediaStore, so every app can
+// see and play it.
+//
+// Collection choice: everything is inserted into MediaStore.Downloads
+// with RELATIVE_PATH Download/SSDM and the file's real MIME type.
+// Inserting into MediaStore.Video with a Download/ relative path is
+// rejected by MediaProvider (Video only allows DCIM/Movies/Pictures),
+// but a video/* row inserted via Downloads still gets media_type=video
+// in the shared MediaStore table, so MediaStore.Video queries (SS
+// Player's library) DO return it. Same for audio/* and image/*.
+// ---------------------------------------------------------------------------
+
+/// Public folder (relative to the storage root) completed files are
+/// published into on API 29+; on API <29 the same folder under the
+/// public Downloads directory.
+const String kPublicRelativePath = 'Download/SSDM';
+
+const Map<String, String> kMimeTypes = {
+  // Video
+  'mp4': 'video/mp4',
+  'm4v': 'video/mp4',
+  'mkv': 'video/x-matroska',
+  'webm': 'video/webm',
+  'avi': 'video/x-msvideo',
+  'mov': 'video/quicktime',
+  '3gp': 'video/3gpp',
+  '3gpp': 'video/3gpp',
+  'ts': 'video/mp2t',
+  'm2ts': 'video/mp2t',
+  'mpg': 'video/mpeg',
+  'mpeg': 'video/mpeg',
+  'wmv': 'video/x-ms-wmv',
+  'flv': 'video/x-flv',
+  'm3u8': 'application/vnd.apple.mpegurl',
+  // Audio
+  'mp3': 'audio/mpeg',
+  'm4a': 'audio/mp4',
+  'aac': 'audio/aac',
+  'ogg': 'audio/ogg',
+  'oga': 'audio/ogg',
+  'opus': 'audio/opus',
+  'flac': 'audio/flac',
+  'wav': 'audio/x-wav',
+  'amr': 'audio/amr',
+  'mid': 'audio/midi',
+  'midi': 'audio/midi',
+  // Images
+  'jpg': 'image/jpeg',
+  'jpeg': 'image/jpeg',
+  'png': 'image/png',
+  'gif': 'image/gif',
+  'webp': 'image/webp',
+  'bmp': 'image/bmp',
+  'svg': 'image/svg+xml',
+  'heic': 'image/heic',
+  'heif': 'image/heif',
+  // Documents / text
+  'pdf': 'application/pdf',
+  'txt': 'text/plain',
+  'srt': 'text/plain',
+  'csv': 'text/csv',
+  'html': 'text/html',
+  'htm': 'text/html',
+  'json': 'application/json',
+  'doc': 'application/msword',
+  'docx':
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'xls': 'application/vnd.ms-excel',
+  'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'ppt': 'application/vnd.ms-powerpoint',
+  'pptx':
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  // Archives / apps / other
+  'zip': 'application/zip',
+  'rar': 'application/x-rar-compressed',
+  '7z': 'application/x-7z-compressed',
+  'tar': 'application/x-tar',
+  'gz': 'application/gzip',
+  'bz2': 'application/x-bzip2',
+  'xz': 'application/x-xz',
+  'apk': 'application/vnd.android.package-archive',
+  'aab': 'application/octet-stream',
+  'exe': 'application/octet-stream',
+  'msi': 'application/octet-stream',
+  'dmg': 'application/octet-stream',
+  'iso': 'application/octet-stream',
+  'torrent': 'application/x-bittorrent',
+};
+
+/// MIME type for [fileName] by extension (case-insensitive, path
+/// prefixes ignored). Unknown / extensionless files are octet-stream:
+/// they still land in public Downloads, just in no media library.
+String mimeTypeForFile(String fileName) {
+  final base = fileName.split('/').last.split('\\').last;
+  final dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot == base.length - 1) return 'application/octet-stream';
+  return kMimeTypes[base.substring(dot + 1).toLowerCase()] ??
+      'application/octet-stream';
+}
+
+/// Which MediaStore media library a published file also appears in
+/// ('video' / 'audio' / 'images'), or null when it is Downloads-only.
+/// Driven by the MIME type MediaProvider derives media_type from, so a
+/// video/* file published via Downloads is listed by MediaStore.Video
+/// (SS Player) even though it physically sits in Download/SSDM.
+String? mediaLibraryForFile(String fileName) {
+  final mime = mimeTypeForFile(fileName);
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('audio/')) return 'audio';
+  if (mime.startsWith('image/')) return 'images';
+  return null;
+}
+
+/// How a completed file will be published: always the Downloads
+/// collection under [kPublicRelativePath] (see the note above), with
+/// the real MIME type so media libraries pick it up.
+({String collection, String relativePath, String mimeType, String? library})
+    publishPlanForFile(String fileName) => (
+          collection: 'downloads',
+          relativePath: kPublicRelativePath,
+          mimeType: mimeTypeForFile(fileName),
+          library: mediaLibraryForFile(fileName),
+        );
+
+/// Public display path for a published file, e.g.
+/// "Download/SSDM/movie.mp4". [actualName] is the name MediaStore
+/// really used (it de-duplicates collisions itself); only its last
+/// path segment is trusted.
+String publicDisplayPath(String actualName) =>
+    '$kPublicRelativePath/${actualName.split('/').last.split('\\').last}';
+
+/// Result of the native publishToDownloads call.
+class PublishResult {
+  final bool success;
+  final String? uri; // content:// URI other apps open the file through
+  final String? displayPath; // Download/SSDM/<actual name>
+  final String? fileName; // actual name MediaStore used
+  final int sizeBytes;
+  final String? error;
+  const PublishResult({
+    required this.success,
+    this.uri,
+    this.displayPath,
+    this.fileName,
+    this.sizeBytes = 0,
+    this.error,
+  });
+}
+
+/// Parse the platform reply. Success requires a usable URI: a reply
+/// claiming success without one is treated as failure, so the app-dir
+/// copy is kept and the publish can be retried.
+PublishResult parsePublishResult(Object? raw) {
+  if (raw is Map) {
+    final uri = raw['uri']?.toString();
+    final ok = raw['success'] == true && uri != null && uri.isNotEmpty;
+    final name = raw['fileName']?.toString();
+    return PublishResult(
+      success: ok,
+      uri: ok ? uri : null,
+      displayPath: ok
+          ? (raw['displayPath']?.toString() ??
+              (name == null ? null : publicDisplayPath(name)))
+          : null,
+      fileName: name,
+      sizeBytes: (raw['sizeBytes'] as num?)?.toInt() ?? 0,
+      error: ok
+          ? null
+          : (raw['error']?.toString() ?? 'Publish failed, no URI returned'),
+    );
+  }
+  return const PublishResult(
+    success: false,
+    error: 'Publish failed, no reply from system',
+  );
+}
+
+/// Whether a completed item still needs publishing to public storage:
+/// completed, no published URI recorded, and a local file path to copy
+/// from. Already-published items are never re-published (no duplicates).
+bool needsPublish({
+  required bool completed,
+  required String? publishedUri,
+  required String? localPath,
+}) =>
+    completed &&
+    (publishedUri == null || publishedUri.isEmpty) &&
+    localPath != null &&
+    localPath.isNotEmpty;
+
 /// Expand batch pattern like file[01-10].zip into URLs.
 List<String> expandBatchPattern(String pattern) {
   final re = RegExp(r'\[(\d+)-(\d+)\]');
@@ -757,6 +955,21 @@ const Map<String, Map<String, String>> kStrings = {
     'ytClearLogin': 'Clear YouTube login',
     'merging': 'Merging audio…',
     'connecting': 'Connecting…',
+    'publishing': 'Saving to Downloads…',
+    'publishedNote': 'Saved to Download/SSDM — visible to all apps',
+    'publishFailedNote':
+        'Saved in app folder only — tap to retry saving to Downloads',
+    'saveToDownloads': 'Save to Downloads/SSDM',
+    'publishExisting': 'Save completed files to Downloads/SSDM',
+    'publishExistingHint':
+        'Completed downloads are saved to Download/SSDM so every app/player can play them.',
+    'publishAllSaved': 'All completed files are in Download/SSDM',
+    'publishPendingCount': 'completed file(s) not in Downloads yet',
+    'publishNow': 'Save now',
+    'publishingExisting': 'Saving completed files to Downloads…',
+    'publishDoneCount': 'saved to Downloads',
+    'publishFailedCount': 'could not be saved (kept in app folder)',
+    'openFailed': 'Could not open this file with any app.',
     'parallelSegments': 'Parallel segments (experimental)',
     'parallelSegmentsHint':
         'Extra parallel HLS segments (up to 12 connections). Downloads already use parallel segments (up to 8) with automatic sequential fallback; this only raises the cap.',
@@ -850,6 +1063,21 @@ const Map<String, Map<String, String>> kStrings = {
     'ytClearLogin': 'YouTube লগইন মুছুন',
     'merging': 'অডিও জোড়া দেওয়া হচ্ছে…',
     'connecting': 'সংযোগ হচ্ছে…',
+    'publishing': 'Downloads এ রাখা হচ্ছে…',
+    'publishedNote': 'Download/SSDM এ রাখা হয়েছে — সব অ্যাপ দেখতে পাবে',
+    'publishFailedNote':
+        'শুধু অ্যাপের ফোল্ডারে আছে — Downloads এ রাখতে আবার চাপুন',
+    'saveToDownloads': 'Downloads/SSDM এ রাখুন',
+    'publishExisting': 'সম্পূর্ণ ফাইল Downloads/SSDM এ রাখুন',
+    'publishExistingHint':
+        'সম্পূর্ণ ডাউনলোড Download/SSDM এ রাখা হয়, যাতে সব অ্যাপ/player চালাতে পারে।',
+    'publishAllSaved': 'সব সম্পূর্ণ ফাইল Download/SSDM এ আছে',
+    'publishPendingCount': 'সম্পূর্ণ ফাইল এখনো Downloads এ যায়নি',
+    'publishNow': 'এখনই রাখুন',
+    'publishingExisting': 'সম্পূর্ণ ফাইল Downloads এ রাখা হচ্ছে…',
+    'publishDoneCount': 'Downloads এ রাখা হয়েছে',
+    'publishFailedCount': 'রাখা যায়নি (অ্যাপের ফোল্ডারেই আছে)',
+    'openFailed': 'কোনো অ্যাপ দিয়ে ফাইলটি খোলা যায়নি।',
     'parallelSegments': 'Parallel segments (পরীক্ষামূলক)',
     'parallelSegmentsHint':
         'আরও বেশি parallel HLS segment (সর্বোচ্চ 12 connection)। Download এমনিতেই parallel হয় (সর্বোচ্চ 8), আটকালে নিজে sequential-এ ফিরে যায়; এটা শুধু cap বাড়ায়।',
@@ -904,8 +1132,21 @@ class DownloadItem {
   List<Segment> segments;
   DlStatus status;
   String? error;
-  String? savePath;
+  String? savePath; // primary location: app-dir path, then public path
   String? dirPath;
+  // Public-storage publishing (v1.5.2): once the completed file has
+  // been copied to Download/SSDM via MediaStore, [publishedUri] is the
+  // content:// URI every app opens it through and [publishedPath] the
+  // public display path. Persisted so an already-published file is
+  // never published (duplicated) again. [localPath] is the app-dir
+  // copy while it still exists (kept when publishing fails, deleted
+  // after a verified publish so a 6 GB file is not stored twice).
+  // [publishError] is the visible note when publishing failed; the
+  // item is still Completed and publishing retries on tap/resume.
+  String? publishedUri;
+  String? publishedPath;
+  String? localPath;
+  String? publishError;
   final int createdAt;
   int connections;
   double speedBps = 0;
@@ -916,6 +1157,8 @@ class DownloadItem {
   // hard timeout) and whether that timeout already fired.
   int bytesReceivedThisRun = 0;
   int mergePercent = -1; // transient mux progress 0-100, -1 unknown
+  bool publishing = false; // transient: copying to Download/SSDM now
+  int publishPercent = -1; // transient publish progress 0-100
   bool stallTimeoutRequested = false;
   // Media requests go out WITHOUT cookies by default (login must not be
   // required, and stale saved cookies can themselves cause 403s). On a
@@ -958,7 +1201,24 @@ class DownloadItem {
     this.diagRefreshes = 0,
     this.extractorSource,
     this.urlFetchedAt = 0,
+    this.publishedUri,
+    this.publishedPath,
+    this.localPath,
+    this.publishError,
   }) : segments = segments ?? [];
+
+  bool get isPublished => publishedUri != null && publishedUri!.isNotEmpty;
+
+  /// App-dir copy to publish from / open locally: the tracked
+  /// [localPath], else (items completed before v1.5.2) [savePath]
+  /// while the file has not been published yet.
+  String? get localFilePath => localPath ?? (isPublished ? null : savePath);
+
+  bool get needsPublishing => needsPublish(
+        completed: status == DlStatus.completed,
+        publishedUri: publishedUri,
+        localPath: localFilePath,
+      );
 
   int get downloadedBytes => finalBytes > 0
       ? finalBytes
@@ -1032,6 +1292,10 @@ class DownloadItem {
         'diagRefreshes': diagRefreshes,
         'extractorSource': extractorSource,
         'urlFetchedAt': urlFetchedAt,
+        'publishedUri': publishedUri,
+        'publishedPath': publishedPath,
+        'localPath': localPath,
+        'publishError': publishError,
       };
 
   factory DownloadItem.fromJson(Map<String, dynamic> j) {
@@ -1076,6 +1340,10 @@ class DownloadItem {
       diagRefreshes: (j['diagRefreshes'] as num?)?.toInt() ?? 0,
       extractorSource: j['extractorSource'] as String?,
       urlFetchedAt: (j['urlFetchedAt'] as num?)?.toInt() ?? 0,
+      publishedUri: j['publishedUri'] as String?,
+      publishedPath: j['publishedPath'] as String?,
+      localPath: j['localPath'] as String?,
+      publishError: j['publishError'] as String?,
     );
   }
 }
@@ -1214,6 +1482,28 @@ class DownloadManager extends ChangeNotifier {
     base ??= await getApplicationDocumentsDirectory();
     saveDir = Directory('${base.path}/$folderName');
     await saveDir!.create(recursive: true);
+    // Reconcile an interrupted publish (process killed while copying a
+    // completed file to Download/SSDM): the download itself finished,
+    // so the item is Completed with the app-dir copy kept; the
+    // migration below retries publishing. Never re-download it.
+    for (final item in items) {
+      if (item.phase != 'publishing') continue;
+      item.phase = null;
+      final local = item.localFilePath;
+      final bytes = local == null ? 0 : await safeFileLength(File(local));
+      if (bytes > 0 && !item.isPublished) {
+        item.status = DlStatus.completed;
+        item.finalBytes = bytes;
+        item.totalBytes = bytes;
+        item.localPath = local;
+        // publishError stays null: interrupted != failed, so the
+        // automatic migration below retries it on this start.
+        item.publishError = null;
+      }
+    }
+    // Platform progress callbacks (mux + publish) live on the manager
+    // so they work even before/without the Downloads page.
+    systemChannel.setMethodCallHandler(_handleSystemCall);
     _uiTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       var any = false;
       for (final i in items) {
@@ -1227,6 +1517,34 @@ class DownloadManager extends ChangeNotifier {
       if (wifiBlocked) _pump();
     });
     notifyListeners();
+    // One-time migration, in the background (never blocks startup):
+    // completed files from before v1.5.2 still sit in the app folder,
+    // invisible to other apps. Publish them one at a time; already
+    // published items are skipped, failures keep the app-dir copy and
+    // stay retryable from the tile / Settings. Only untried items run
+    // automatically, so a file that failed for lack of space is not
+    // re-copied (and re-failed) on every app start.
+    unawaited(publishAllCompleted(onlyUntried: true));
+  }
+
+  /// Native -> Dart progress callbacks: mux percent and publish
+  /// percent, both keyed by item id.
+  Future<void> _handleSystemCall(MethodCall call) async {
+    final args = call.arguments as Map?;
+    final id = args?['id']?.toString();
+    final percent = (args?['percent'] as num?)?.toInt();
+    if (id == null || percent == null) return;
+    for (final item in items) {
+      if (item.id != id) continue;
+      if (call.method == 'muxProgress' && item.phase == 'merging') {
+        item.mergePercent = percent.clamp(0, 100);
+        notifyListeners();
+      } else if (call.method == 'publishProgress' && item.publishing) {
+        item.publishPercent = percent.clamp(0, 100);
+        notifyListeners();
+      }
+      break;
+    }
   }
 
   Future<void> saveSettings() async {
@@ -1280,7 +1598,229 @@ class DownloadManager extends ChangeNotifier {
     });
   }
 
+  /// Immediate persist for state that must survive a crash right now
+  /// (published URI recorded before the app-dir copy is deleted, so a
+  /// restart never publishes a second copy).
+  Future<void> persistNow() async {
+    _persistTimer?.cancel();
+    await _prefs?.setString(
+      'downloads',
+      jsonEncode(items.map((i) => i.toJson()).toList()),
+    );
+  }
+
   bool isDuplicate(String url) => items.any((i) => i.url == url);
+
+  // -----------------------------------------------------------------------
+  // Publishing completed files to public Download/SSDM (v1.5.2)
+  // -----------------------------------------------------------------------
+
+  bool _publishingAll = false;
+  int publishAllDone = 0;
+  int publishAllTotal = 0;
+  bool get publishingAll => _publishingAll;
+
+  /// Completed items whose file is not in public storage yet.
+  List<DownloadItem> get unpublishedCompleted =>
+      items.where((i) => i.needsPublishing).toList();
+
+  /// Copy [item]'s completed file into public Download/SSDM via
+  /// MediaStore (native stream copy, progress callbacks, IS_PENDING
+  /// flow on API 29+), so every app/gallery/player can see and play
+  /// it. Never throws and never loses the file: on any failure the
+  /// app-dir copy stays, the item stays Completed, and [publishError]
+  /// carries the exact reason for the tile/Properties note. On a
+  /// verified success the published URI/path are persisted first and
+  /// only then is the app-dir copy deleted (no double storage).
+  /// Returns true when the file is published (or already was).
+  Future<bool> publishCompleted(DownloadItem item) async {
+    if (item.isPublished) return true;
+    if (item.publishing) return false;
+    final source = item.localFilePath;
+    if (source == null || source.isEmpty) {
+      // Keep an existing explanation (e.g. deleted outside SSDM).
+      item.publishError ??= 'Completed file path is missing.';
+      persist();
+      notifyListeners();
+      return false;
+    }
+    final sourceFile = File(source);
+    final sourceBytes = await safeFileLength(sourceFile);
+    if (sourceBytes <= 0) {
+      item.publishError = 'Completed file is missing from the app folder.';
+      persist();
+      notifyListeners();
+      return false;
+    }
+    item.publishing = true;
+    item.phase = 'publishing';
+    item.publishPercent = 0;
+    item.publishError = null;
+    item.localPath = source;
+    persist();
+    notifyListeners();
+    _syncDownloadService();
+    try {
+      // Publish under the final file's real name (it may carry a
+      // " (1)" de-duplication suffix item.fileName does not).
+      final publishName = source.split('/').last;
+      final plan = publishPlanForFile(publishName);
+      final result = parsePublishResult(
+        await systemChannel.invokeMethod<Object>('publishToDownloads', {
+          'id': item.id,
+          'path': source,
+          'fileName': publishName,
+          'mimeType': plan.mimeType,
+          'relativePath': plan.relativePath,
+        }),
+      );
+      if (!result.success) {
+        item.publishError = result.error ?? 'Publish failed';
+        return false;
+      }
+      if (result.sizeBytes > 0 && result.sizeBytes != sourceBytes) {
+        // Native verifies the copied byte count too; belt and braces:
+        // a short public copy must not replace the good app-dir file.
+        item.publishError =
+            'Saved copy is incomplete (${formatBytes(result.sizeBytes)} '
+            'of ${formatBytes(sourceBytes)}).';
+        try {
+          await systemChannel.invokeMethod<bool>('deletePublished', {
+            'uri': result.uri,
+          });
+        } catch (_) {}
+        return false;
+      }
+      item.publishedUri = result.uri;
+      item.publishedPath = result.displayPath ?? publicDisplayPath(publishName);
+      item.savePath = item.publishedPath;
+      item.publishError = null;
+      if (item.diagDetail == null) {
+        item.diagDetail = kPublicRelativePath;
+      }
+      // Record the URI before deleting the app-dir copy: a crash in
+      // between must not publish a duplicate on the next start.
+      await persistNow();
+      try {
+        if (await sourceFile.exists()) await sourceFile.delete();
+        item.localPath = null;
+      } catch (_) {
+        // Published copy is good; a leftover app-dir duplicate is
+        // harmless and tracked by localPath for delete cleanup.
+        item.localPath = source;
+      }
+      return true;
+    } catch (e) {
+      item.publishError = sanitizeDiagDetail('$e');
+      return false;
+    } finally {
+      item.publishing = false;
+      item.phase = null;
+      item.publishPercent = -1;
+      await persistNow();
+      notifyListeners();
+      _syncDownloadService();
+    }
+  }
+
+  /// Publish every completed-but-unpublished file, one at a time
+  /// (bounded: a folder of multi-GB movies must not copy in parallel).
+  /// Runs automatically on app start for pre-v1.5.2 downloads
+  /// ([onlyUntried]: skip items that already failed once, so a
+  /// no-space failure is not re-copied on every start) and from
+  /// Settings / resume-all on demand (all items). Returns
+  /// (published, failed) counts; items whose local file is gone count
+  /// as failed with a visible note.
+  Future<({int published, int failed})> publishAllCompleted({
+    bool onlyUntried = false,
+  }) async {
+    if (_publishingAll) return (published: 0, failed: 0);
+    final todo = unpublishedCompleted
+        .where((i) => !onlyUntried || i.publishError == null)
+        .toList();
+    if (todo.isEmpty) return (published: 0, failed: 0);
+    _publishingAll = true;
+    publishAllDone = 0;
+    publishAllTotal = todo.length;
+    notifyListeners();
+    var published = 0;
+    var failed = 0;
+    try {
+      for (final item in todo) {
+        // The item may have been deleted while an earlier file copied.
+        if (!items.contains(item) || item.isPublished) continue;
+        if (await publishCompleted(item)) {
+          published++;
+        } else {
+          failed++;
+        }
+        publishAllDone++;
+        notifyListeners();
+      }
+    } finally {
+      _publishingAll = false;
+      publishAllDone = 0;
+      publishAllTotal = 0;
+      notifyListeners();
+      _syncDownloadService();
+    }
+    return (published: published, failed: failed);
+  }
+
+  /// Open/play a completed item with the system chooser, so the user
+  /// picks any player (SS Player included). An unpublished item first
+  /// retries publishing (tap-to-retry); if that still fails, the
+  /// app-dir file is opened directly so playback is never blocked.
+  /// Returns false only when nothing could be opened.
+  Future<bool> openItem(DownloadItem item) async {
+    if (item.status == DlStatus.completed &&
+        !item.isPublished &&
+        !item.publishing) {
+      await publishCompleted(item);
+    }
+    if (item.isPublished) {
+      var exists = true;
+      try {
+        exists = await systemChannel.invokeMethod<bool>('publishedExists', {
+              'uri': item.publishedUri,
+            }) ??
+            true;
+      } catch (_) {}
+      if (!exists) {
+        // Deleted outside SSDM (gallery/file manager): say so plainly
+        // instead of opening a dead URI forever.
+        item.publishedUri = null;
+        item.publishedPath = null;
+        item.publishError =
+            'File was deleted outside SSDM (from Download/SSDM). '
+            'Download it again to restore it.';
+        item.savePath = item.localPath;
+        await persistNow();
+        notifyListeners();
+        return false;
+      }
+      try {
+        final opened = await systemChannel.invokeMethod<bool>(
+          'openPublished',
+          {
+            'uri': item.publishedUri,
+            'mimeType': mimeTypeForFile(
+              item.publishedPath ?? item.fileName,
+            ),
+            'title': item.fileName,
+          },
+        );
+        if (opened == true) return true;
+      } catch (_) {}
+      // Fall through to the app-dir copy if one still exists.
+    }
+    final local = item.localFilePath;
+    if (local != null && await File(local).exists()) {
+      final result = await OpenFilex.open(local);
+      return result.type == ResultType.done;
+    }
+    return false;
+  }
 
   /// Hard timeout: a run that receives ZERO bytes in 30 s (playlist,
   /// probe, segment or audio stage — any mode) fails visibly and stays
@@ -1294,7 +1834,8 @@ class DownloadManager extends ChangeNotifier {
       if (item.status != DlStatus.downloading ||
           item.pauseRequested ||
           item.bytesReceivedThisRun > 0 ||
-          item.phase == 'merging') {
+          item.phase == 'merging' ||
+          item.publishing) {
         return;
       }
       item.stallTimeoutRequested = true;
@@ -1419,8 +1960,11 @@ class DownloadManager extends ChangeNotifier {
   /// download, updates the notification at most every ~2 s, stops when no
   /// download is active. Fire-and-forget; failures never affect downloads.
   void _syncDownloadService() {
-    final active =
-        items.where((i) => i.status == DlStatus.downloading).toList();
+    // Publishing a multi-GB file to Download/SSDM is also long-running
+    // work the foreground service must protect from being killed.
+    final active = items
+        .where((i) => i.status == DlStatus.downloading || i.publishing)
+        .toList();
     if (active.isEmpty) {
       if (_serviceRunning) {
         _serviceRunning = false;
@@ -1432,13 +1976,18 @@ class DownloadManager extends ChangeNotifier {
     }
     final now = DateTime.now();
     final first = active.first;
-    final percent = first.totalBytes > 0
-        ? (first.progress * 100).round().clamp(0, 100)
-        : -1;
+    final percent = first.publishing && first.publishPercent >= 0
+        ? first.publishPercent
+        : first.totalBytes > 0
+            ? (first.progress * 100).round().clamp(0, 100)
+            : -1;
     final label =
         active.length == 1 ? first.fileName : '${active.length} downloads';
-    final text = '$label • ${formatSpeed(totalSpeed)}'
-        '${percent >= 0 ? ' • $percent%' : ''}';
+    final text = first.publishing && active.length == 1
+        ? '$label • ${t('publishing')}'
+            '${percent >= 0 ? ' $percent%' : ''}'
+        : '$label • ${formatSpeed(totalSpeed)}'
+            '${percent >= 0 ? ' • $percent%' : ''}';
     if (!_serviceRunning) {
       _serviceRunning = true;
       _lastServiceUpdate = now;
@@ -1538,6 +2087,10 @@ class DownloadManager extends ChangeNotifier {
   }
 
   void resumeAll() {
+    // Completed-but-unpublished files retry publishing, not downloading.
+    if (unpublishedCompleted.isNotEmpty) {
+      unawaited(publishAllCompleted());
+    }
     for (final i in items) {
       if (i.status == DlStatus.paused || i.status == DlStatus.failed) {
         i.connections = effectiveConnections(
@@ -1555,6 +2108,7 @@ class DownloadManager extends ChangeNotifier {
   }
 
   void pause(DownloadItem item) {
+    if (item.publishing) return; // local copy: let it finish
     item.pauseRequested = true;
     item.activeClient?.close(force: true);
     if (item.status == DlStatus.queued) {
@@ -1566,6 +2120,13 @@ class DownloadManager extends ChangeNotifier {
   }
 
   void resume(DownloadItem item) {
+    if (item.publishing) return;
+    if (item.status == DlStatus.completed) {
+      // Resume on a completed item = retry saving to Downloads;
+      // never re-download a finished file.
+      if (!item.isPublished) unawaited(publishCompleted(item));
+      return;
+    }
     item.connections = effectiveConnections(
       itemConnections: item.connections,
       currentSetting: connections,
@@ -1588,6 +2149,7 @@ class DownloadManager extends ChangeNotifier {
   }
 
   Future<void> restart(DownloadItem item) async {
+    if (item.publishing) return;
     pause(item);
     await Future.delayed(const Duration(milliseconds: 300));
     final part = _partFile(item);
@@ -1602,12 +2164,21 @@ class DownloadManager extends ChangeNotifier {
     item.hlsSegDone = 0;
     item.hlsAudioSegDone = 0;
     item.savePath = null;
+    // The old published file stays in Download/SSDM (restart never
+    // deleted the old final file either); the fresh download publishes
+    // as a new copy and MediaStore de-duplicates the name.
+    item.publishedUri = null;
+    item.publishedPath = null;
+    item.localPath = null;
+    item.publishError = null;
     item.finalBytes = 0;
     item.phase = null;
+    item.status = DlStatus.paused; // so resume() re-queues, not publishes
     resume(item);
   }
 
   Future<void> delete(DownloadItem item, {bool deleteFile = false}) async {
+    if (item.publishing) return; // wait for the copy to land first
     pause(item);
     item.hlsSegDone = 0;
     item.hlsAudioSegDone = 0;
@@ -1617,9 +2188,23 @@ class DownloadManager extends ChangeNotifier {
     final audio = _audioPartFile(item);
     if (await audio.exists()) await audio.delete();
     await _deleteHlsSegDirs(item);
-    if (deleteFile && item.savePath != null) {
-      final f = File(item.savePath!);
-      if (await f.exists()) await f.delete();
+    if (deleteFile) {
+      // Published copy: delete through MediaStore (the owner app may
+      // delete its own row without extra permission). Without
+      // deleteFile the public file stays in Download/SSDM, playable
+      // from every app, exactly like a file-manager download.
+      if (item.isPublished) {
+        try {
+          await systemChannel.invokeMethod<bool>('deletePublished', {
+            'uri': item.publishedUri,
+          });
+        } catch (_) {}
+      }
+      final local = item.localFilePath;
+      if (local != null) {
+        final f = File(local);
+        if (await f.exists()) await f.delete();
+      }
     }
     persist();
     notifyListeners();
@@ -2069,6 +2654,7 @@ class DownloadManager extends ChangeNotifier {
     );
     if (item.finalBytes > 0) item.totalBytes = item.finalBytes;
     item.savePath = finalPath;
+    item.localPath = finalPath;
     item.phase = null;
     item.error = null;
     item.diagStage = 'done';
@@ -2077,8 +2663,21 @@ class DownloadManager extends ChangeNotifier {
     if (!(item.diagDetail?.startsWith('audio ') ?? false)) {
       item.diagDetail = null;
     }
-    item.status = DlStatus.completed;
     item.speedBps = 0;
+    // Publish to public Download/SSDM before showing Completed, with
+    // the visible "Saving to Downloads… N%" phase (a 6 GB copy takes
+    // a while and must not look stuck at 100%). Publishing never
+    // fails the download: on error the app-dir file stays, the item
+    // still completes, and publishError explains + retries on tap.
+    // Status stays downloading during the copy so the foreground
+    // service keeps protecting the process.
+    await persistNow();
+    notifyListeners();
+    await publishCompleted(item);
+    item.phase = null;
+    item.status = DlStatus.completed;
+    await persistNow();
+    notifyListeners();
     onItemCompleted?.call(item);
   }
 
@@ -2148,8 +2747,8 @@ class DownloadManager extends ChangeNotifier {
     final audioPart = _audioPartFile(item);
     // Already finalized (e.g. resumed after mux): output exists, parts gone.
     if (await _partsTotalBytes(
-          await _muxPartPaths(item, audioStream: false),
-        ) <=
+              await _muxPartPaths(item, audioStream: false),
+            ) <=
             0 &&
         await safeFileLength(File(finalPath)) > 0) {
       await _deleteMuxParts(item);
@@ -2676,10 +3275,10 @@ class DownloadManager extends ChangeNotifier {
     if (workers > 1 && todo.isNotEmpty) {
       watchdog = Timer.periodic(const Duration(seconds: 2), (_) {
         final now = DateTime.now();
-        final noBytesYet = bytesReceived == 0 &&
-            now.difference(streamStarted).inSeconds >= 20;
-        final stalledMidStream = bytesReceived > 0 &&
-            now.difference(lastByteAt).inSeconds >= 30;
+        final noBytesYet =
+            bytesReceived == 0 && now.difference(streamStarted).inSeconds >= 20;
+        final stalledMidStream =
+            bytesReceived > 0 && now.difference(lastByteAt).inSeconds >= 30;
         if (noBytesYet || stalledMidStream) {
           parallelAborted = true;
           try {
@@ -3205,7 +3804,18 @@ class DownloadManager extends ChangeNotifier {
   }
 
   Future<String> sha256Of(DownloadItem item) async {
-    final path = item.savePath;
+    // Published file: the app-dir copy is gone, so hash through the
+    // content URI natively (streamed, never loaded into memory).
+    if (item.isPublished) {
+      final hash = await systemChannel.invokeMethod<String>('sha256Uri', {
+        'uri': item.publishedUri,
+      });
+      if (hash == null || hash.isEmpty) {
+        throw StateError('Published file could not be read');
+      }
+      return hash;
+    }
+    final path = item.localFilePath;
     if (path == null) throw StateError('File not downloaded yet');
     final digest = await sha256.bind(File(path).openRead()).first;
     return digest.toString();
@@ -3643,33 +4253,23 @@ class _DownloadsPageState extends State<DownloadsPage>
       if (ctx != null) {
         ScaffoldMessenger.of(ctx).showSnackBar(
           SnackBar(
-            content: Text('${manager.t('completedSnack')}: ${item.fileName}'),
-            action: item.savePath == null
-                ? null
-                : SnackBarAction(
-                    label: manager.t('openFile'),
-                    onPressed: () => OpenFilex.open(item.savePath!),
-                  ),
+            content: Text(
+              item.isPublished
+                  ? '${manager.t('completedSnack')}: ${item.fileName} '
+                      '(${item.publishedPath})'
+                  : '${manager.t('completedSnack')}: ${item.fileName} — '
+                      '${manager.t('publishFailedNote')}',
+            ),
+            action: SnackBarAction(
+              label: manager.t('openFile'),
+              onPressed: () => manager.openItem(item),
+            ),
           ),
         );
       }
     };
-    systemChannel.setMethodCallHandler((call) async {
-      if (call.method == 'muxProgress') {
-        final args = call.arguments as Map?;
-        final id = args?['id']?.toString();
-        final percent = (args?['percent'] as num?)?.toInt();
-        if (id != null && percent != null) {
-          for (final item in manager.items) {
-            if (item.id == id && item.phase == 'merging') {
-              item.mergePercent = percent.clamp(0, 100);
-              manager.refreshUi();
-              break;
-            }
-          }
-        }
-      }
-    });
+    // muxProgress / publishProgress handlers are registered by the
+    // manager in init() so progress works on every tab.
     shareChannel.setMethodCallHandler((call) async {
       if (call.method == 'onSharedText') {
         final text = call.arguments as String?;
@@ -3947,15 +4547,21 @@ class DownloadTile extends StatelessWidget {
         item.phase == 'merging' && item.status == DlStatus.downloading;
     final connecting =
         item.phase == 'connecting' && item.status == DlStatus.downloading;
-    final statusText = merging
-        ? '${manager.t('merging')}${item.mergePercent >= 0 ? ' ${item.mergePercent}%' : ''}'
-        : connecting
-            ? manager.t('connecting')
-            : manager.t(item.status.name);
+    final publishing = item.publishing;
+    final statusText = publishing
+        ? '${manager.t('publishing')}${item.publishPercent >= 0 ? ' ${item.publishPercent}%' : ''}'
+        : merging
+            ? '${manager.t('merging')}${item.mergePercent >= 0 ? ' ${item.mergePercent}%' : ''}'
+            : connecting
+                ? manager.t('connecting')
+                : manager.t(item.status.name);
     final sizeText = item.displayTotalBytes > 0
         ? '${formatBytes(item.downloadedBytes)} / ${formatBytes(item.displayTotalBytes)}'
         : formatBytes(item.downloadedBytes);
-    final extra = item.status == DlStatus.downloading && !merging && !connecting
+    final extra = item.status == DlStatus.downloading &&
+            !merging &&
+            !connecting &&
+            !publishing
         ? ' • ${formatSpeed(item.speedBps)} • ETA ${formatEta(item.displayTotalBytes - item.downloadedBytes, item.speedBps)}'
         : '';
     // Glass tile: translucency + light border over the gradient
@@ -4002,11 +4608,13 @@ class DownloadTile extends StatelessWidget {
           children: [
             const SizedBox(height: 4),
             LinearProgressIndicator(
-              value: item.status == DlStatus.completed
-                  ? 1
-                  : merging && item.mergePercent >= 0
-                      ? item.mergePercent / 100
-                      : (item.displayTotalBytes > 0 ? item.progress : null),
+              value: publishing && item.publishPercent >= 0
+                  ? item.publishPercent / 100
+                  : item.status == DlStatus.completed
+                      ? 1
+                      : merging && item.mergePercent >= 0
+                          ? item.mergePercent / 100
+                          : (item.displayTotalBytes > 0 ? item.progress : null),
             ),
             const SizedBox(height: 4),
             Text(
@@ -4035,13 +4643,37 @@ class DownloadTile extends StatelessWidget {
                 maxLines: 4,
                 overflow: TextOverflow.ellipsis,
               ),
+            if (item.isPublished && item.publishedPath != null)
+              Text(
+                item.publishedPath!,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            if (!publishing &&
+                item.status == DlStatus.completed &&
+                !item.isPublished)
+              Text(
+                '${manager.t('publishFailedNote')}'
+                '${item.publishError == null ? '' : ': ${item.publishError}'}',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+              ),
           ],
         ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (item.status == DlStatus.downloading ||
-                item.status == DlStatus.queued)
+            if (!publishing &&
+                (item.status == DlStatus.downloading ||
+                    item.status == DlStatus.queued))
               IconButton(
                 icon: const Icon(Icons.pause),
                 tooltip: manager.t('pause'),
@@ -4054,16 +4686,30 @@ class DownloadTile extends StatelessWidget {
                 tooltip: manager.t('resume'),
                 onPressed: () => manager.resume(item),
               ),
+            if (!publishing && item.status == DlStatus.completed)
+              IconButton(
+                icon: const Icon(Icons.play_circle_fill),
+                tooltip: manager.t('openFile'),
+                onPressed: () => _open(context),
+              ),
             PopupMenuButton<String>(
               onSelected: (v) => _onMenu(context, v),
               itemBuilder: (_) => [
                 if (item.status == DlStatus.completed)
                   PopupMenuItem(
                     value: 'open',
+                    enabled: !publishing,
                     child: Text(manager.t('openFile')),
+                  ),
+                if (item.status == DlStatus.completed && !item.isPublished)
+                  PopupMenuItem(
+                    value: 'publish',
+                    enabled: !publishing,
+                    child: Text(manager.t('saveToDownloads')),
                   ),
                 PopupMenuItem(
                   value: 'restart',
+                  enabled: !publishing,
                   child: Text(manager.t('restart')),
                 ),
                 PopupMenuItem(value: 'copy', child: Text(manager.t('copyUrl'))),
@@ -4073,23 +4719,37 @@ class DownloadTile extends StatelessWidget {
                 ),
                 PopupMenuItem(
                   value: 'delete',
+                  enabled: !publishing,
                   child: Text(manager.t('delete')),
                 ),
               ],
             ),
           ],
         ),
-        onTap: item.status == DlStatus.completed && item.savePath != null
-            ? () => OpenFilex.open(item.savePath!)
+        // Tap a completed item: retries publishing first when needed,
+        // then opens with the system chooser (any player).
+        onTap: item.status == DlStatus.completed && !publishing
+            ? () => _open(context)
             : null,
       ),
     );
   }
 
+  Future<void> _open(BuildContext context) async {
+    final ok = await manager.openItem(item);
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(manager.t('openFailed'))),
+      );
+    }
+  }
+
   Future<void> _onMenu(BuildContext context, String v) async {
     switch (v) {
       case 'open':
-        if (item.savePath != null) await OpenFilex.open(item.savePath!);
+        await _open(context);
+      case 'publish':
+        await manager.publishCompleted(item);
       case 'restart':
         await manager.restart(item);
       case 'copy':
@@ -4155,77 +4815,129 @@ class _PropertiesDialogState extends State<PropertiesDialog> {
   @override
   Widget build(BuildContext context) {
     final i = widget.item;
-    return GlassDialog(
-      title: Text(manager.t('properties')),
-      content: SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              i.fileName,
-              style: const TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            Text('${manager.t('status')}: ${manager.t(i.status.name)}'),
-            Text(
-              '${manager.t('size')}: ${formatBytes(i.downloadedBytes)} / ${i.displayTotalBytes > 0 ? formatBytes(i.displayTotalBytes) : '?'}',
-            ),
-            Text(
-              '${manager.t('path')}: ${i.savePath ?? manager.saveDir?.path ?? ''}',
-            ),
-            if (i.phase != null) Text('Phase: ${i.phase}'),
-            if (i.error != null) ...[
+    return ListenableBuilder(
+      listenable: manager,
+      builder: (context, _) => GlassDialog(
+        title: Text(manager.t('properties')),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                i.fileName,
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
               const SizedBox(height: 8),
+              Text('${manager.t('status')}: ${manager.t(i.status.name)}'),
+              Text(
+                '${manager.t('size')}: ${formatBytes(i.downloadedBytes)} / ${i.displayTotalBytes > 0 ? formatBytes(i.displayTotalBytes) : '?'}',
+              ),
               SelectableText(
-                'Error: ${i.error}',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Theme.of(context).colorScheme.error,
+                '${manager.t('path')}: '
+                '${i.publishedPath ?? i.savePath ?? manager.saveDir?.path ?? ''}',
+              ),
+              if (i.publishing)
+                Text(
+                  '${manager.t('publishing')}'
+                  '${i.publishPercent >= 0 ? ' ${i.publishPercent}%' : ''}',
+                )
+              else if (i.isPublished)
+                Text(manager.t('publishedNote'))
+              else if (i.status == DlStatus.completed)
+                SelectableText(
+                  '${manager.t('publishFailedNote')}'
+                  '${i.publishError == null ? '' : ': ${i.publishError}'}',
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.error,
+                  ),
                 ),
-              ),
-            ],
-            if (i.diagnosticLine != null) ...[
+              if (i.phase != null) Text('Phase: ${i.phase}'),
+              if (i.error != null) ...[
+                const SizedBox(height: 8),
+                SelectableText(
+                  'Error: ${i.error}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                ),
+              ],
+              if (i.diagnosticLine != null) ...[
+                const SizedBox(height: 8),
+                SelectableText(
+                  'Diagnostic: ${i.diagnosticLine}',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ],
               const SizedBox(height: 8),
-              SelectableText(
-                'Diagnostic: ${i.diagnosticLine}',
-                style: const TextStyle(fontSize: 12),
-              ),
+              SelectableText(i.url, style: const TextStyle(fontSize: 12)),
+              if (i.status == DlStatus.completed) ...[
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: i.publishing
+                          ? null
+                          : () async {
+                              final ok = await manager.openItem(i);
+                              if (!ok && context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(manager.t('openFailed')),
+                                  ),
+                                );
+                              }
+                            },
+                      icon: const Icon(Icons.play_arrow),
+                      label: Text(manager.t('openFile')),
+                    ),
+                    if (!i.isPublished)
+                      OutlinedButton.icon(
+                        onPressed: i.publishing
+                            ? null
+                            : () => manager.publishCompleted(i),
+                        icon: const Icon(Icons.save_alt),
+                        label: Text(manager.t('saveToDownloads')),
+                      ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 12),
+              if (_hash != null)
+                SelectableText(
+                  '${manager.t('sha256')}:\n$_hash',
+                  style: const TextStyle(fontSize: 11),
+                )
+              else if (i.status == DlStatus.completed)
+                OutlinedButton(
+                  onPressed: _busy
+                      ? null
+                      : () async {
+                          setState(() => _busy = true);
+                          try {
+                            final h = await manager.sha256Of(i);
+                            if (mounted) setState(() => _hash = h);
+                          } catch (e) {
+                            if (mounted) setState(() => _hash = '$e');
+                          } finally {
+                            if (mounted) setState(() => _busy = false);
+                          }
+                        },
+                  child: Text('${manager.t('compute')} ${manager.t('sha256')}'),
+                ),
             ],
-            const SizedBox(height: 8),
-            SelectableText(i.url, style: const TextStyle(fontSize: 12)),
-            const SizedBox(height: 12),
-            if (_hash != null)
-              SelectableText(
-                '${manager.t('sha256')}:\n$_hash',
-                style: const TextStyle(fontSize: 11),
-              )
-            else if (i.status == DlStatus.completed)
-              OutlinedButton(
-                onPressed: _busy
-                    ? null
-                    : () async {
-                        setState(() => _busy = true);
-                        try {
-                          final h = await manager.sha256Of(i);
-                          if (mounted) setState(() => _hash = h);
-                        } catch (e) {
-                          if (mounted) setState(() => _hash = '$e');
-                        } finally {
-                          if (mounted) setState(() => _busy = false);
-                        }
-                      },
-                child: Text('${manager.t('compute')} ${manager.t('sha256')}'),
-              ),
-          ],
+          ),
         ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(manager.t('close')),
+          ),
+        ],
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: Text(manager.t('close')),
-        ),
-      ],
     );
   }
 }
@@ -4673,7 +5385,50 @@ class SettingsPage extends StatelessWidget {
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.folder),
                     title: Text(manager.t('saveFolder')),
-                    subtitle: Text(manager.saveDir?.path ?? ''),
+                    subtitle: Text(
+                      '$kPublicRelativePath\n${manager.t('publishExistingHint')}',
+                    ),
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.save_alt),
+                    title: Text(manager.t('publishExisting')),
+                    subtitle: Text(
+                      manager.publishingAll
+                          ? '${manager.t('publishingExisting')} '
+                              '${manager.publishAllDone}/${manager.publishAllTotal}'
+                          : manager.unpublishedCompleted.isEmpty
+                              ? manager.t('publishAllSaved')
+                              : '${manager.unpublishedCompleted.length} '
+                                  '${manager.t('publishPendingCount')}',
+                    ),
+                    trailing: manager.publishingAll
+                        ? const SizedBox(
+                            width: 24,
+                            height: 24,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : FilledButton(
+                            onPressed: manager.unpublishedCompleted.isEmpty
+                                ? null
+                                : () async {
+                                    final r =
+                                        await manager.publishAllCompleted();
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                            '${r.published} '
+                                            '${manager.t('publishDoneCount')}'
+                                            '${r.failed > 0 ? ', ${r.failed} ${manager.t('publishFailedCount')}' : ''}',
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                  },
+                            child: Text(manager.t('publishNow')),
+                          ),
                   ),
                   const Divider(),
                   ListTile(
@@ -4730,8 +5485,7 @@ Future<void> checkForUpdates(
 }) async {
   void snack(String msg) {
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(msg)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   if (manual) snack(manager.t('checkingUpdates'));
@@ -4833,8 +5587,7 @@ Future<bool> downloadAndInstallUpdate(
 }) async {
   void snack(String msg) {
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(msg)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   try {
@@ -4859,8 +5612,7 @@ Future<bool> downloadAndInstallUpdate(
     var canInstall = true;
     try {
       canInstall =
-          await systemChannel.invokeMethod<bool>('canInstallPackages') ??
-              true;
+          await systemChannel.invokeMethod<bool>('canInstallPackages') ?? true;
     } catch (_) {}
     if (!canInstall) {
       try {
@@ -4887,7 +5639,6 @@ Future<bool> downloadAndInstallUpdate(
     return false;
   }
 }
-
 
 Future<void> showTorrentDialog(BuildContext context, String url) async {
   final isMagnet = url.toLowerCase().startsWith('magnet:');
@@ -5294,8 +6045,7 @@ class _BrowserPageState extends State<BrowserPage> {
     final glassBorder = dark
         ? Colors.white.withValues(alpha: 0.28)
         : Colors.white.withValues(alpha: 0.75);
-    Widget glassIconButton(IconData icon, VoidCallback onPressed) =>
-        Padding(
+    Widget glassIconButton(IconData icon, VoidCallback onPressed) => Padding(
           padding: const EdgeInsets.only(right: 8),
           child: IconButton(
             icon: Icon(icon),

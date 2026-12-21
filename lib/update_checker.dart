@@ -8,7 +8,7 @@ import 'dart:convert';
 import 'dart:io';
 
 /// Keep in sync with pubspec.yaml version (without +build).
-const String kAppVersion = '1.5.1';
+const String kAppVersion = '1.5.2';
 
 const String kUpdateRepo = 'sajibsarder109/ss-download-manager-android';
 
@@ -131,7 +131,8 @@ Future<UpdateInfo> fetchLatestRelease({
   try {
     final req = await client
         .getUrl(
-          Uri.parse('https://api.github.com/repos/$kUpdateRepo/releases/latest'),
+          Uri.parse(
+              'https://api.github.com/repos/$kUpdateRepo/releases/latest'),
         )
         .timeout(timeout);
     req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
