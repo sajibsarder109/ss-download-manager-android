@@ -6,11 +6,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.MediaScannerConnection
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.StatFs
@@ -45,13 +49,29 @@ import java.util.Collections
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class MainActivity : FlutterActivity() {
     private var sharedText: String? = null
     private var channel: MethodChannel? = null
     private var systemChannel: MethodChannel? = null
 
+    /** Publish waiting on the API <29 storage-permission answer. */
+    private class PendingPublish(
+        val id: String?,
+        val path: String,
+        val fileName: String,
+        val mimeType: String,
+        val relativePath: String,
+        val result: MethodChannel.Result
+    )
+
+    private var pendingPublish: PendingPublish? = null
+
     companion object {
+        private const val PUBLISH_PERMISSION_REQUEST = 1002
         // Headroom so B-frame PTS (which step back by the reorder
         // delay, a few frames) stay >= 0 after the origin shift,
         // applied to BOTH tracks so A/V sync is unchanged. Mirrored
@@ -166,6 +186,91 @@ class MainActivity : FlutterActivity() {
                     "freeSpaceBytes" -> {
                         val path = call.argument<String>("path")
                         result.success(freeSpaceBytes(path))
+                    }
+                    // v1.5.2: publish completed files to public
+                    // Download/SSDM so every app can play them.
+                    "publishToDownloads" -> {
+                        val publishId = call.argument<String>("id")
+                        val path = call.argument<String>("path")
+                        val fileName = call.argument<String>("fileName")
+                        val mimeType = call.argument<String>("mimeType")
+                        val relativePath =
+                            call.argument<String>("relativePath")
+                        if (path == null || fileName == null) {
+                            result.success(
+                                mapOf(
+                                    "success" to false,
+                                    "error" to "Missing publish arguments"
+                                )
+                            )
+                        } else if (Build.VERSION.SDK_INT < 29 &&
+                            checkSelfPermission(
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            ) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            // API <29 public copy needs the legacy
+                            // storage permission: ask, then publish (or
+                            // fail visibly) from the callback.
+                            pendingPublish = PendingPublish(
+                                publishId, path, fileName,
+                                mimeType ?: "application/octet-stream",
+                                relativePath ?: "Download/SSDM", result
+                            )
+                            try {
+                                requestPermissions(
+                                    arrayOf(
+                                        Manifest.permission
+                                            .WRITE_EXTERNAL_STORAGE
+                                    ),
+                                    PUBLISH_PERMISSION_REQUEST
+                                )
+                            } catch (e: Exception) {
+                                pendingPublish = null
+                                result.success(
+                                    mapOf(
+                                        "success" to false,
+                                        "error" to "Storage permission " +
+                                            "could not be requested"
+                                    )
+                                )
+                            }
+                        } else {
+                            runPublish(
+                                publishId, path, fileName,
+                                mimeType ?: "application/octet-stream",
+                                relativePath ?: "Download/SSDM", result
+                            )
+                        }
+                    }
+                    "openPublished" -> {
+                        result.success(
+                            openPublished(
+                                call.argument<String>("uri"),
+                                call.argument<String>("mimeType"),
+                                call.argument<String>("title")
+                            )
+                        )
+                    }
+                    "deletePublished" -> {
+                        val uri = call.argument<String>("uri")
+                        Thread {
+                            val deleted = deletePublished(uri)
+                            runOnUiThread { result.success(deleted) }
+                        }.start()
+                    }
+                    "publishedExists" -> {
+                        val uri = call.argument<String>("uri")
+                        Thread {
+                            val exists = publishedExists(uri)
+                            runOnUiThread { result.success(exists) }
+                        }.start()
+                    }
+                    "sha256Uri" -> {
+                        val uri = call.argument<String>("uri")
+                        Thread {
+                            val hash = sha256Uri(uri)
+                            runOnUiThread { result.success(hash) }
+                        }.start()
                     }
                     "muxMp4" -> {
                         val muxId = call.argument<String>("id")
@@ -2452,6 +2557,406 @@ private class FastMp4Muxer(
         }
         extractor.advance()
         return true
+    }
+
+    // -----------------------------------------------------------------
+    // Publishing completed files to public Download/SSDM (v1.5.2)
+    //
+    // Completed files used to live only in the app-specific external
+    // dir, which MediaStore does not index: galleries/other players
+    // (incl. SS Player, listing MediaStore.Video) never saw them.
+    // Now the finished file is stream-copied (256 KB buffer, never
+    // loaded into memory — 5-6 GB safe) into MediaStore.Downloads
+    // with RELATIVE_PATH Download/SSDM and the real MIME type.
+    // Downloads is deliberate: MediaStore.Video rejects a Download/
+    // relative path (only DCIM/Movies/Pictures), while a video/* row
+    // inserted via Downloads still gets media_type=video, so
+    // MediaStore.Video queries DO return it from Download/SSDM.
+    // IS_PENDING keeps the half-copied file invisible to other apps
+    // until the copy is verified complete. Any failure deletes the
+    // partial public row/file and reports the exact error; Dart then
+    // keeps the app-dir copy and the item stays Completed.
+    // -----------------------------------------------------------------
+
+    private fun runPublish(
+        id: String?,
+        path: String,
+        fileName: String,
+        mimeType: String,
+        relativePath: String,
+        result: MethodChannel.Result
+    ) {
+        Thread {
+            val outcome: Map<String, Any?> = try {
+                publishToDownloads(id, path, fileName, mimeType, relativePath)
+            } catch (e: Exception) {
+                mapOf(
+                    "success" to false,
+                    "error" to (e.message ?: e.javaClass.simpleName)
+                )
+            }
+            runOnUiThread { result.success(outcome) }
+        }.start()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != PUBLISH_PERMISSION_REQUEST) return
+        val pending = pendingPublish ?: return
+        pendingPublish = null
+        if (grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            runPublish(
+                pending.id, pending.path, pending.fileName,
+                pending.mimeType, pending.relativePath, pending.result
+            )
+        } else {
+            pending.result.success(
+                mapOf(
+                    "success" to false,
+                    "error" to "Storage permission denied; file kept " +
+                        "in the app folder"
+                )
+            )
+        }
+    }
+
+    /** Stream-copy [source] into [write], reporting percent progress
+     * (throttled to whole-percent changes). Returns bytes copied. */
+    private fun streamCopyWithProgress(
+        source: File,
+        write: (ByteArray, Int) -> Unit,
+        onProgress: (Int) -> Unit
+    ): Long {
+        val total = source.length()
+        var copied = 0L
+        var lastPercent = -1
+        val buffer = ByteArray(256 * 1024)
+        BufferedInputStream(FileInputStream(source), 256 * 1024).use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read == 0) continue
+                write(buffer, read)
+                copied += read
+                if (total > 0) {
+                    val percent = (copied * 100 / total).toInt()
+                        .coerceIn(0, 100)
+                    if (percent != lastPercent) {
+                        lastPercent = percent
+                        onProgress(percent)
+                    }
+                }
+            }
+        }
+        onProgress(100)
+        return copied
+    }
+
+    private fun publishProgress(id: String?, percent: Int) {
+        runOnUiThread {
+            systemChannel?.invokeMethod(
+                "publishProgress",
+                mapOf("id" to id, "percent" to percent)
+            )
+        }
+    }
+
+    private fun publishToDownloads(
+        id: String?,
+        path: String,
+        fileName: String,
+        mimeType: String,
+        relativePath: String
+    ): Map<String, Any?> {
+        val source = File(path)
+        if (!source.isFile || source.length() <= 0L) {
+            return mapOf(
+                "success" to false,
+                "error" to "Completed file is missing from the app folder"
+            )
+        }
+        return if (Build.VERSION.SDK_INT >= 29) {
+            publishViaMediaStore(id, source, fileName, mimeType, relativePath)
+        } else {
+            publishViaPublicDir(id, source, fileName, mimeType, relativePath)
+        }
+    }
+
+    private fun publishViaMediaStore(
+        id: String?,
+        source: File,
+        fileName: String,
+        mimeType: String,
+        relativePath: String
+    ): Map<String, Any?> {
+        val resolver = contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+        ) ?: return mapOf(
+            "success" to false,
+            "error" to "MediaStore refused the file (no URI)"
+        )
+        try {
+            val output = resolver.openOutputStream(uri, "w")
+                ?: throw IllegalStateException(
+                    "Could not open the Downloads file for writing"
+                )
+            val copied = output.use { out ->
+                streamCopyWithProgress(
+                    source,
+                    { buffer, count -> out.write(buffer, 0, count) }
+                ) { percent -> publishProgress(id, percent) }
+            }
+            if (copied != source.length()) {
+                throw IllegalStateException(
+                    "Saved copy is incomplete ($copied of " +
+                        "${source.length()} bytes)"
+                )
+            }
+            val done = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            if (resolver.update(uri, done, null, null) <= 0) {
+                throw IllegalStateException(
+                    "MediaStore did not publish the finished file"
+                )
+            }
+            // Read back the name MediaStore really used (it
+            // de-duplicates collisions) and the recorded size.
+            var actualName = fileName
+            var actualRelative = relativePath
+            var recordedSize = copied
+            try {
+                resolver.query(
+                    uri,
+                    arrayOf(
+                        MediaStore.MediaColumns.DISPLAY_NAME,
+                        MediaStore.MediaColumns.RELATIVE_PATH,
+                        MediaStore.MediaColumns.SIZE
+                    ),
+                    null, null, null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        cursor.getString(0)?.let { actualName = it }
+                        cursor.getString(1)?.let {
+                            actualRelative = it.trim('/')
+                        }
+                        val size = cursor.getLong(2)
+                        if (size > 0) recordedSize = size
+                    }
+                }
+            } catch (_: Exception) {
+                // Read-back is best-effort; the copy already verified.
+            }
+            if (recordedSize != copied) {
+                throw IllegalStateException(
+                    "Saved copy size mismatch ($recordedSize of " +
+                        "$copied bytes)"
+                )
+            }
+            return mapOf(
+                "success" to true,
+                "uri" to uri.toString(),
+                "fileName" to actualName,
+                "displayPath" to "$actualRelative/$actualName",
+                "sizeBytes" to copied
+            )
+        } catch (e: Exception) {
+            // Never leave a half-copied public file behind.
+            try {
+                resolver.delete(uri, null, null)
+            } catch (_: Exception) {
+            }
+            return mapOf(
+                "success" to false,
+                "error" to (e.message ?: e.javaClass.simpleName)
+            )
+        }
+    }
+
+    /** API <29: copy into the public Downloads/SSDM directory and let
+     * MediaScanner index it, so media libraries see it too. */
+    private fun publishViaPublicDir(
+        id: String?,
+        source: File,
+        fileName: String,
+        mimeType: String,
+        relativePath: String
+    ): Map<String, Any?> {
+        @Suppress("DEPRECATION")
+        val downloads = Environment.getExternalStoragePublicDirectory(
+            Environment.DIRECTORY_DOWNLOADS
+        )
+        val sub = relativePath.removePrefix("Download/").trim('/')
+            .ifEmpty { "SSDM" }
+        val dir = File(downloads, sub)
+        if (!dir.exists() && !dir.mkdirs()) {
+            return mapOf(
+                "success" to false,
+                "error" to "Could not create ${dir.absolutePath}"
+            )
+        }
+        var dest = File(dir, fileName)
+        if (dest.exists()) {
+            val dot = fileName.lastIndexOf('.')
+            val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+            val ext = if (dot > 0) fileName.substring(dot) else ""
+            var i = 1
+            while (dest.exists()) {
+                dest = File(dir, "$stem ($i)$ext")
+                i++
+            }
+        }
+        try {
+            val copied = BufferedOutputStream(
+                FileOutputStream(dest), 256 * 1024
+            ).use { out ->
+                streamCopyWithProgress(
+                    source,
+                    { buffer, count -> out.write(buffer, 0, count) }
+                ) { percent -> publishProgress(id, percent) }
+            }
+            if (copied != source.length() || dest.length() != copied) {
+                throw IllegalStateException(
+                    "Saved copy is incomplete ($copied of " +
+                        "${source.length()} bytes)"
+                )
+            }
+            // Index it: without the scan, MediaStore.Video/Audio
+            // queries on old Android would not list the file.
+            val latch = CountDownLatch(1)
+            var scannedUri: Uri? = null
+            MediaScannerConnection.scanFile(
+                this,
+                arrayOf(dest.absolutePath),
+                arrayOf(mimeType)
+            ) { _, uri ->
+                scannedUri = uri
+                latch.countDown()
+            }
+            latch.await(15, TimeUnit.SECONDS)
+            return mapOf(
+                "success" to true,
+                "uri" to (scannedUri ?: Uri.fromFile(dest)).toString(),
+                "fileName" to dest.name,
+                "displayPath" to dest.absolutePath,
+                "sizeBytes" to copied
+            )
+        } catch (e: Exception) {
+            try {
+                dest.delete()
+            } catch (_: Exception) {
+            }
+            return mapOf(
+                "success" to false,
+                "error" to (e.message ?: e.javaClass.simpleName)
+            )
+        }
+    }
+
+    /** Open a published file with the system chooser (any player,
+     * SS Player included) through its content URI. */
+    private fun openPublished(
+        uriText: String?,
+        mimeType: String?,
+        title: String?
+    ): Boolean {
+        if (uriText.isNullOrEmpty()) return false
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(
+                    Uri.parse(uriText),
+                    mimeType?.takeIf { it.isNotEmpty() } ?: "*/*"
+                )
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_ACTIVITY_NEW_TASK
+                )
+            }
+            val chooser = Intent.createChooser(intent, title).apply {
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_ACTIVITY_NEW_TASK
+                )
+            }
+            startActivity(chooser)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun deletePublished(uriText: String?): Boolean {
+        if (uriText.isNullOrEmpty()) return false
+        return try {
+            val uri = Uri.parse(uriText)
+            if (uri.scheme == "file") {
+                val file = File(uri.path ?: return false)
+                val deleted = !file.exists() || file.delete()
+                if (deleted) {
+                    MediaScannerConnection.scanFile(
+                        this, arrayOf(file.absolutePath), null, null
+                    )
+                }
+                deleted
+            } else {
+                contentResolver.delete(uri, null, null) > 0
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun publishedExists(uriText: String?): Boolean {
+        if (uriText.isNullOrEmpty()) return false
+        return try {
+            val uri = Uri.parse(uriText)
+            if (uri.scheme == "file") {
+                File(uri.path ?: return false).isFile
+            } else {
+                contentResolver.openFileDescriptor(uri, "r")?.use { true }
+                    ?: false
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Streamed SHA-256 of a published file (content or file URI). */
+    private fun sha256Uri(uriText: String?): String? {
+        if (uriText.isNullOrEmpty()) return null
+        return try {
+            val uri = Uri.parse(uriText)
+            val input = if (uri.scheme == "file") {
+                FileInputStream(File(uri.path ?: return null))
+            } else {
+                contentResolver.openInputStream(uri) ?: return null
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            BufferedInputStream(input, 256 * 1024).use { stream ->
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read < 0) break
+                    if (read > 0) digest.update(buffer, 0, read)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun downloadServiceIntent(action: String, text: String, percent: Int): Intent {
