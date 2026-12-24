@@ -68,7 +68,12 @@ Download Manager** দিলেই কোয়ালিটি বেছে ড�
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Sajib Sarder.
+GNU General Public License v3.0 — see [LICENSE](LICENSE).
+Copyright (c) 2026 Sajib Sarder.
+
+SSDM Android uses [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor)
+for YouTube extraction; NewPipeExtractor is licensed under GPL-3.0-or-later,
+so this app is distributed under GPL-3.0 as well.
 
 ## Code signing policy
 
