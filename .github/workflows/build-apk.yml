@@ -37,6 +37,7 @@ jobs:
           rm -rf regen/test && cp -r test regen/test
           rm -f regen/analysis_options.yaml
           cp android/app/src/main/AndroidManifest.xml regen/android/app/src/main/AndroidManifest.xml
+          cp -r android/app/src/main/res/mipmap-* regen/android/app/src/main/res/ 2>/dev/null || true
           mkdir -p regen/android/app/src/main/kotlin/com/sajibsarder/ss_download_manager
           cp android/app/src/main/kotlin/com/sajibsarder/ss_download_manager/MainActivity.kt regen/android/app/src/main/kotlin/com/sajibsarder/ss_download_manager/MainActivity.kt
           # Ensure minSdk 24
