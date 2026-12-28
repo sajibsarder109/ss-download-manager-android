@@ -3885,8 +3885,24 @@ const shareChannel = MethodChannel('ssdm/share');
 const systemChannel = MethodChannel('ssdm/system');
 final navigatorKey = GlobalKey<NavigatorState>();
 
+/// Share-popup mode: opened via Share -> SSDM from another app.
+/// Only the download popup shows over that app; the main UI never
+/// appears, and choosing a quality starts the download in the
+/// background and returns to the other app.
+bool popupMode = false;
+String? pendingShareUrl;
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  final route = WidgetsBinding.instance.platformDispatcher.defaultRouteName;
+  if (route.startsWith('/share')) {
+    final text = Uri.tryParse(route)?.queryParameters['text'];
+    final url = text == null ? null : firstUrlInText(text);
+    if (url != null) {
+      popupMode = true;
+      pendingShareUrl = url;
+    }
+  }
   await manager.init();
   runApp(const SsdmApp());
 }
@@ -4239,8 +4255,97 @@ class GlassDialog extends StatelessWidget {
   }
 }
 
-class SsdmApp extends StatelessWidget {
+class SsdmApp extends StatefulWidget {
   const SsdmApp({super.key});
+  @override
+  State<SsdmApp> createState() => _SsdmAppState();
+}
+
+class _SsdmAppState extends State<SsdmApp> {
+  @override
+  void initState() {
+    super.initState();
+    shareChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onSharedText') {
+        final text = call.arguments as String?;
+        final url = text == null ? null : firstUrlInText(text);
+        if (url != null && mounted) {
+          popupMode = true;
+          manager.refreshUi();
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _handleSharePopup(url);
+          });
+        }
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final pending = pendingShareUrl;
+      if (pending != null) {
+        pendingShareUrl = null;
+        if (mounted) _handleSharePopup(pending);
+        return;
+      }
+      // Shared text from cold start (fallback path).
+      try {
+        final shared = await shareChannel.invokeMethod<String>('getSharedText');
+        final url = shared == null ? null : firstUrlInText(shared);
+        if (url != null && mounted) {
+          popupMode = true;
+          manager.refreshUi();
+          _handleSharePopup(url);
+        }
+      } catch (_) {}
+    });
+  }
+
+  Future<void> _closePopup() async {
+    popupMode = false;
+    manager.refreshUi();
+    try {
+      await shareChannel.invokeMethod<bool>('closePopup');
+    } catch (_) {}
+  }
+
+  /// Popup over the sharing app: quality picker for video links,
+  /// a simple Download dialog for other links. Either way the
+  /// download starts in the background and we return to that app;
+  /// the main SSDM UI is never shown.
+  Future<void> _handleSharePopup(String url) async {
+    final ctx = navigatorKey.currentContext;
+    if (ctx == null) return;
+    if (isVideoPageUrl(url)) {
+      await showVideoQualityPicker(ctx, url, onDone: _closePopup);
+      return;
+    }
+    if (url.toLowerCase().startsWith('magnet:') ||
+        url.toLowerCase().contains('.torrent')) {
+      await showTorrentDialog(ctx, url);
+      await _closePopup();
+      return;
+    }
+    final go = await showDialog<bool>(
+      context: ctx,
+      builder: (dctx) => GlassDialog(
+        icon: const Icon(Icons.download, size: 36),
+        title: Text(manager.t('download')),
+        content: Text(url, maxLines: 3, overflow: TextOverflow.ellipsis),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dctx, false),
+            child: Text(manager.t('cancel')),
+          ),
+          FilledButton.icon(
+            icon: const Icon(Icons.download),
+            label: Text(manager.t('download')),
+            onPressed: () => Navigator.pop(dctx, true),
+          ),
+        ],
+      ),
+    );
+    if (go == true) manager.add(url);
+    await _closePopup();
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -4252,9 +4357,12 @@ class SsdmApp extends StatelessWidget {
         themeMode: manager.themeMode,
         theme: glassTheme(Brightness.light),
         darkTheme: glassTheme(Brightness.dark),
-        builder: (context, child) =>
-            GlassBackground(child: child ?? const SizedBox.shrink()),
-        home: const HomePage(),
+        builder: (context, child) => popupMode
+            ? (child ?? const SizedBox.shrink())
+            : GlassBackground(child: child ?? const SizedBox.shrink()),
+        home: popupMode
+            ? const Scaffold(backgroundColor: Colors.transparent)
+            : const HomePage(),
       ),
     );
   }
@@ -4298,23 +4406,7 @@ class _DownloadsPageState extends State<DownloadsPage>
     };
     // muxProgress / publishProgress handlers are registered by the
     // manager in init() so progress works on every tab.
-    shareChannel.setMethodCallHandler((call) async {
-      if (call.method == 'onSharedText') {
-        final text = call.arguments as String?;
-        final url = text == null ? null : firstUrlInText(text);
-        if (url != null && mounted) _handleIncomingLink(url);
-      }
-    });
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      // Shared text from cold start.
-      try {
-        final shared = await shareChannel.invokeMethod<String>('getSharedText');
-        final url = shared == null ? null : firstUrlInText(shared);
-        if (url != null && mounted) {
-          _handleIncomingLink(url);
-          return;
-        }
-      } catch (_) {}
       _offerClipboard();
       // Silent update check, at most once a day; only speaks up when
       // a newer release actually exists. Never forced.
@@ -5712,7 +5804,8 @@ Future<void> showTorrentDialog(BuildContext context, String url) async {
 
 /// Fetch formats for a YouTube/Facebook (or generic video) page URL and
 /// show the quality picker; chosen format goes to the download engine.
-Future<void> showVideoQualityPicker(BuildContext context, String url) async {
+Future<void> showVideoQualityPicker(BuildContext context, String url,
+    {Future<void> Function()? onDone}) async {
   showDialog(
     context: context,
     barrierDismissible: false,
@@ -5734,9 +5827,13 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
       Navigator.pop(context); // loading
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
     }
+    await onDone?.call();
     return;
   }
-  if (!context.mounted) return;
+  if (!context.mounted) {
+    await onDone?.call();
+    return;
+  }
   Navigator.pop(context); // loading
   final chosen = await showDialog<VideoFormat>(
     context: context,
@@ -5792,6 +5889,7 @@ Future<void> showVideoQualityPicker(BuildContext context, String url) async {
       extractorSource: info.extractor,
     );
   }
+  await onDone?.call();
 }
 
 // ---------------------------------------------------------------------------
