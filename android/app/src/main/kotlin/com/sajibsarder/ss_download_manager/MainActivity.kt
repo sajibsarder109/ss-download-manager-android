@@ -90,7 +90,7 @@ open class MainActivity : FlutterActivity() {
         val cache = FlutterEngineCache.getInstance()
         cache.get(ENGINE_ID)?.let { return it }
         val engine = FlutterEngine(context)
-        engine.navigationChannel.setInitialRoute(getInitialRoute())
+        engine.navigationChannel.setInitialRoute(getInitialRoute() ?: "/")
         engine.dartExecutor.executeDartEntrypoint(
             DartExecutor.DartEntrypoint.createDefault()
         )
