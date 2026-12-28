@@ -973,6 +973,20 @@ const Map<String, Map<String, String>> kStrings = {
     'parallelSegments': 'Parallel segments (experimental)',
     'parallelSegmentsHint':
         'Extra parallel HLS segments (up to 12 connections). Downloads already use parallel segments (up to 8) with automatic sequential fallback; this only raises the cap.',
+    'back': 'Back',
+    'forward': 'Forward',
+    'reload': 'Reload',
+    'newTab': 'New tab',
+    'tabs': 'Tabs',
+    'bookmarks': 'Bookmarks',
+    'addBookmark': 'Add bookmark',
+    'noBookmarks': 'No bookmarks yet',
+    'adBlocker': 'Ad blocker (blocked)',
+    'externalSite': 'Open another website?',
+    'externalSiteBody':
+        'This page is trying to take you to a different website (often an ad). Allow it?',
+    'allow': 'Allow',
+    'block': 'Block',
   },
   'bn': {
     'appTitle': 'SS Download Manager',
@@ -1081,6 +1095,20 @@ const Map<String, Map<String, String>> kStrings = {
     'parallelSegments': 'Parallel segments (পরীক্ষামূলক)',
     'parallelSegmentsHint':
         'আরও বেশি parallel HLS segment (সর্বোচ্চ 12 connection)। Download এমনিতেই parallel হয় (সর্বোচ্চ 8), আটকালে নিজে sequential-এ ফিরে যায়; এটা শুধু cap বাড়ায়।',
+    'back': 'পিছনে (Back)',
+    'forward': 'সামনে (Forward)',
+    'reload': 'Reload',
+    'newTab': 'নতুন Tab',
+    'tabs': 'Tab সমূহ',
+    'bookmarks': 'Bookmark সমূহ',
+    'addBookmark': 'Bookmark যোগ করুন',
+    'noBookmarks': 'এখনো কোনো bookmark নেই',
+    'adBlocker': 'Ad blocker (block হয়েছে)',
+    'externalSite': 'অন্য website-এ যাবেন?',
+    'externalSiteBody':
+        'এই page আপনাকে অন্য website-এ নিয়ে যেতে চাইছে (সাধারণত ad)। Allow করবেন?',
+    'allow': 'Allow করুন',
+    'block': 'Block করুন',
   },
 };
 
@@ -5795,7 +5823,11 @@ class _HomePageState extends State<HomePage> {
         return Scaffold(
           body: IndexedStack(
             index: _tab,
-            children: const [DownloadsPage(), BrowserPage(), SettingsPage()],
+            children: [
+              const DownloadsPage(),
+              BrowserPage(isActive: _tab == 1),
+              const SettingsPage(),
+            ],
           ),
           bottomNavigationBar: ClipRect(
             child: BackdropFilter(
@@ -5844,19 +5876,60 @@ class _HomePageState extends State<HomePage> {
 // Built-in browser with media sniffing
 // ---------------------------------------------------------------------------
 
+class _BrowserTab {
+  _BrowserTab(this.controller, this.url);
+  final WebViewController controller;
+  String url;
+  String title = '';
+  double progress = 0;
+  final Set<String> media = {};
+  bool allowNextNav = false;
+}
+
 class BrowserPage extends StatefulWidget {
-  const BrowserPage({super.key});
+  const BrowserPage({super.key, this.isActive = false});
+  final bool isActive;
   @override
   State<BrowserPage> createState() => _BrowserPageState();
 }
 
 class _BrowserPageState extends State<BrowserPage> {
-  late final WebViewController _controller;
+  final List<_BrowserTab> _tabs = [];
+  int _active = 0;
   final TextEditingController _address = TextEditingController();
-  double _progress = 0;
-  String _currentUrl = '';
-  final Set<String> _media = {};
   Timer? _sniffTimer;
+  List<String> _bookmarks = [];
+  final Set<String> _allowedHosts = {};
+  int _blockedAds = 0;
+
+  _BrowserTab get _tab => _tabs[_active];
+  WebViewController get _controller => _tab.controller;
+  String get _currentUrl => _tab.url;
+
+  static const _adHosts = [
+    'doubleclick.net', 'googlesyndication.com', 'googleadservices.com',
+    'adservice.google', 'amazon-adsystem.com', 'ads.yahoo.com',
+    'popads.net', 'popcash.net', 'propellerads.com', 'adsterra.com',
+    'exoclick.com', 'juicyads.com', 'trafficjunky.net', 'hilltopads.com',
+    'clickadu.com', 'mgid.com', 'taboola.com', 'outbrain.com',
+    'revcontent.com', 'adcash.com', 'bidvertiser.com', 'yllix.com',
+    'monetag.com', 'pushground.com', 'a-ads.com', 'coinzilla.com',
+    'adnxs.com', 'rubiconproject.com', 'pubmatic.com', 'openx.net',
+    'smartadserver.com', 'criteo.com', 'scorecardresearch.com',
+  ];
+
+  static bool _isAdHost(String host) =>
+      _adHosts.any((a) => host == a || host.endsWith('.$a') || host.contains(a));
+
+  static String _rootDomain(String host) {
+    final parts = host.split('.');
+    if (parts.length <= 2) return host;
+    const twoLevel = {'co', 'com', 'net', 'org', 'ac', 'gov'};
+    if (twoLevel.contains(parts[parts.length - 2]) && parts.length >= 3) {
+      return parts.sublist(parts.length - 3).join('.');
+    }
+    return parts.sublist(parts.length - 2).join('.');
+  }
 
   static const _sniffJs = r'''
 (function() {
@@ -5879,10 +5952,63 @@ class _BrowserPageState extends State<BrowserPage> {
 })();
 ''';
 
+  // Cosmetic ad-block: hide common ad containers/iframes and kill
+  // full-page click-catcher overlays used by popunder ads.
+  static const _adBlockJs = r'''
+(function() {
+  if (window.__ssdmAdBlock) return; window.__ssdmAdBlock = 1;
+  var css = document.createElement('style');
+  css.textContent = [
+    'ins.adsbygoogle, .adsbygoogle, [id^="google_ads"], [class*="ad-banner"],',
+    '[class*="adsbox"], [id*="taboola"], [class*="taboola"], [id*="outbrain"],',
+    'iframe[src*="doubleclick"], iframe[src*="googlesyndication"],',
+    'iframe[src*="adsterra"], iframe[src*="popads"], iframe[src*="exoclick"],',
+    'div[class*="popup-ad"], div[id*="popup-ad"], .mgbox, [class*="mgid"]',
+    '{ display: none !important; }'
+  ].join('');
+  (document.head || document.documentElement).appendChild(css);
+  setInterval(function() {
+    document.querySelectorAll('div, a').forEach(function(el) {
+      try {
+        var s = getComputedStyle(el);
+        if ((s.position === 'fixed' || s.position === 'absolute') &&
+            parseInt(s.zIndex || '0') > 9000 &&
+            el.offsetWidth >= innerWidth * 0.9 &&
+            el.offsetHeight >= innerHeight * 0.9 &&
+            !el.querySelector('video')) {
+          el.style.display = 'none';
+        }
+      } catch (e) {}
+    });
+  }, 1500);
+})();
+''';
+
   @override
   void initState() {
     super.initState();
-    _controller = WebViewController()
+    _tabs.add(_makeTab('https://www.google.com'));
+    _loadBookmarks();
+    _sniffTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (widget.isActive) _sniff();
+    });
+  }
+
+  Future<void> _loadBookmarks() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (mounted) {
+      setState(() => _bookmarks = prefs.getStringList('bookmarks') ?? []);
+    }
+  }
+
+  Future<void> _saveBookmarks() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('bookmarks', _bookmarks);
+  }
+
+  _BrowserTab _makeTab(String url) {
+    late _BrowserTab tab;
+    final controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..addJavaScriptChannel(
         'SsdmMedia',
@@ -5890,29 +6016,31 @@ class _BrowserPageState extends State<BrowserPage> {
           try {
             final list =
                 (jsonDecode(msg.message) as List).map((e) => '$e').toList();
-            final before = _media.length;
-            _media.addAll(list);
-            if (_media.length != before && mounted) setState(() {});
+            final before = tab.media.length;
+            tab.media.addAll(list);
+            if (tab.media.length != before && mounted) setState(() {});
           } catch (_) {}
         },
       )
       ..setNavigationDelegate(
         NavigationDelegate(
           onProgress: (p) {
-            if (mounted) setState(() => _progress = p / 100);
+            tab.progress = p / 100;
+            if (mounted && identical(tab, _tab)) setState(() {});
           },
           onPageStarted: (url) {
-            _media.clear();
-            if (mounted) {
-              setState(() {
-                _currentUrl = url;
-                _address.text = url;
-              });
+            tab.media.clear();
+            tab.url = url;
+            if (mounted && identical(tab, _tab)) {
+              setState(() => _address.text = url);
             }
           },
-          onPageFinished: (url) {
-            _currentUrl = url;
-            _sniff();
+          onPageFinished: (url) async {
+            tab.url = url;
+            tab.controller.runJavaScript(_adBlockJs).catchError((_) {});
+            if (identical(tab, _tab)) _sniff();
+            tab.title = await tab.controller.getTitle() ?? '';
+            if (mounted) setState(() {});
             final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
             if (host.contains('youtube.com') || host.contains('google.com')) {
               manager.captureYouTubeCookies();
@@ -5920,30 +6048,82 @@ class _BrowserPageState extends State<BrowserPage> {
           },
           onUrlChange: (change) {
             final url = change.url ?? '';
-            if (mounted && url.isNotEmpty) {
-              setState(() {
-                _currentUrl = url;
-                _address.text = url;
-              });
+            if (url.isEmpty) return;
+            tab.url = url;
+            if (mounted && identical(tab, _tab)) {
+              setState(() => _address.text = url);
             }
           },
-          onNavigationRequest: (req) {
-            final url = req.url;
-            if (url.toLowerCase().startsWith('magnet:') ||
-                url.toLowerCase().contains('.torrent')) {
-              showTorrentDialog(context, url);
-              return NavigationDecision.prevent;
-            }
-            return NavigationDecision.navigate;
-          },
+          onNavigationRequest: (req) => _onNav(tab, req),
         ),
       )
-      ..loadRequest(Uri.parse('https://www.google.com'));
-    _sniffTimer = Timer.periodic(const Duration(seconds: 3), (_) => _sniff());
+      ..loadRequest(Uri.parse(url));
+    tab = _BrowserTab(controller, url)..allowNextNav = true;
+    return tab;
+  }
+
+  NavigationDecision _onNav(_BrowserTab tab, NavigationRequest req) {
+    final url = req.url;
+    final lower = url.toLowerCase();
+    if (lower.startsWith('magnet:') || lower.contains('.torrent')) {
+      showTorrentDialog(context, url);
+      return NavigationDecision.prevent;
+    }
+    if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+      return NavigationDecision.prevent;
+    }
+    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    // Ad blocker: known ad/tracker hosts never load.
+    if (_isAdHost(host)) {
+      _blockedAds++;
+      if (mounted) setState(() {});
+      return NavigationDecision.prevent;
+    }
+    if (!req.isMainFrame) return NavigationDecision.navigate;
+    if (tab.allowNextNav) {
+      tab.allowNextNav = false;
+      return NavigationDecision.navigate;
+    }
+    final currentHost = Uri.tryParse(tab.url)?.host.toLowerCase() ?? '';
+    if (currentHost.isEmpty ||
+        _rootDomain(host) == _rootDomain(currentHost) ||
+        _allowedHosts.contains(host)) {
+      return NavigationDecision.navigate;
+    }
+    // Cross-site jump (typical ad/popunder redirect): ask first.
+    _askExternal(tab, url, host);
+    return NavigationDecision.prevent;
+  }
+
+  Future<void> _askExternal(_BrowserTab tab, String url, String host) async {
+    if (!mounted) return;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(manager.t('externalSite')),
+        content: Text('${manager.t('externalSiteBody')}\n\n$host'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(manager.t('block')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(manager.t('allow')),
+          ),
+        ],
+      ),
+    );
+    if (go == true) {
+      _allowedHosts.add(host);
+      tab.allowNextNav = true;
+      tab.controller.loadRequest(Uri.parse(url));
+    }
   }
 
   void _sniff() {
     _controller.runJavaScript(_sniffJs).catchError((_) {});
+    _controller.runJavaScript(_adBlockJs).catchError((_) {});
   }
 
   @override
@@ -5951,6 +6131,11 @@ class _BrowserPageState extends State<BrowserPage> {
     _sniffTimer?.cancel();
     _address.dispose();
     super.dispose();
+  }
+
+  void _load(String url) {
+    _tab.allowNextNav = true;
+    _controller.loadRequest(Uri.parse(url));
   }
 
   void _go(String input) {
@@ -5970,7 +6155,127 @@ class _BrowserPageState extends State<BrowserPage> {
         'https://www.google.com/search?q=${Uri.encodeQueryComponent(text)}',
       );
     }
+    _tab.allowNextNav = true;
     _controller.loadRequest(uri);
+  }
+
+  void _newTab([String url = 'https://www.google.com']) {
+    setState(() {
+      _tabs.add(_makeTab(url));
+      _active = _tabs.length - 1;
+      _address.text = url;
+    });
+  }
+
+  void _closeTab(int i) {
+    setState(() {
+      _tabs.removeAt(i);
+      if (_tabs.isEmpty) {
+        _tabs.add(_makeTab('https://www.google.com'));
+        _active = 0;
+      } else if (_active >= _tabs.length) {
+        _active = _tabs.length - 1;
+      }
+      _address.text = _tab.url;
+    });
+  }
+
+  void _showTabs() {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(
+              title: Text(
+                '${manager.t('tabs')} (${_tabs.length})',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              trailing: IconButton(
+                icon: const Icon(Icons.add),
+                tooltip: manager.t('newTab'),
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  _newTab();
+                },
+              ),
+            ),
+            for (var i = 0; i < _tabs.length; i++)
+              ListTile(
+                leading: Icon(
+                  i == _active ? Icons.tab : Icons.tab_outlined,
+                  color: i == _active
+                      ? Theme.of(context).colorScheme.primary
+                      : null,
+                ),
+                title: Text(
+                  _tabs[i].title.isEmpty ? _tabs[i].url : _tabs[i].title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  _tabs[i].url,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _closeTab(i);
+                  },
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  setState(() {
+                    _active = i;
+                    _address.text = _tab.url;
+                  });
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showBookmarks() {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(
+              title: Text(
+                manager.t('bookmarks'),
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+            if (_bookmarks.isEmpty)
+              ListTile(title: Text(manager.t('noBookmarks'))),
+            for (final url in _bookmarks)
+              ListTile(
+                leading: const Icon(Icons.bookmark),
+                title: Text(url, maxLines: 1, overflow: TextOverflow.ellipsis),
+                trailing: IconButton(
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: () {
+                    setState(() => _bookmarks.remove(url));
+                    _saveBookmarks();
+                    Navigator.pop(ctx);
+                  },
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _load(url);
+                },
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
   bool get _isVideoPage => isVideoPageUrl(_currentUrl);
@@ -5980,7 +6285,7 @@ class _BrowserPageState extends State<BrowserPage> {
       await showVideoQualityPicker(context, _currentUrl);
       return;
     }
-    final media = _media.toList();
+    final media = _tab.media.toList();
     await showModalBottomSheet(
       context: context,
       builder: (ctx) => SafeArea(
@@ -6024,20 +6329,28 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
+  Future<void> _handleBack() async {
+    if (await _controller.canGoBack()) {
+      _tab.allowNextNav = true;
+      await _controller.goBack();
+    } else if (_tabs.length > 1) {
+      _closeTab(_active);
+    } else {
+      manager.requestedTab = 0;
+      manager.refreshUi();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final pending = manager.pendingBrowserUrl;
     if (pending != null) {
       manager.pendingBrowserUrl = null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _controller.loadRequest(Uri.parse(pending));
+        if (mounted) _load(pending);
       });
     }
-    final showFab = _isVideoPage || _media.isNotEmpty;
-    // Liquid Glass browser chrome: frosted translucent app bar,
-    // address bar, nav buttons and shortcut chips over the gradient,
-    // matching the rest of the app (the WebView content itself stays
-    // exactly as the site renders it).
+    final showFab = _isVideoPage || _tab.media.isNotEmpty;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final glassFill = dark
         ? Colors.white.withValues(alpha: 0.14)
@@ -6045,142 +6358,209 @@ class _BrowserPageState extends State<BrowserPage> {
     final glassBorder = dark
         ? Colors.white.withValues(alpha: 0.28)
         : Colors.white.withValues(alpha: 0.75);
-    Widget glassIconButton(IconData icon, VoidCallback onPressed) => Padding(
-          padding: const EdgeInsets.only(right: 8),
-          child: IconButton(
-            icon: Icon(icon),
-            onPressed: onPressed,
-            style: IconButton.styleFrom(
-              backgroundColor: glassFill,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-                side: BorderSide(color: glassBorder),
-              ),
-            ),
-          ),
-        );
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(manager.t('browser')),
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        scrolledUnderElevation: 0,
-        flexibleSpace: ClipRect(
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: dark
-                    ? Colors.white.withValues(alpha: 0.07)
-                    : Colors.white.withValues(alpha: 0.35),
-                border: Border(
-                  bottom: BorderSide(color: glassBorder),
+    return PopScope(
+      canPop: !widget.isActive,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && widget.isActive) _handleBack();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          automaticallyImplyLeading: false,
+          titleSpacing: 12,
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          flexibleSpace: ClipRect(
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: dark
+                      ? Colors.white.withValues(alpha: 0.07)
+                      : Colors.white.withValues(alpha: 0.35),
+                  border: Border(bottom: BorderSide(color: glassBorder)),
                 ),
               ),
             ),
           ),
-        ),
-        actions: [
-          glassIconButton(Icons.arrow_back, () async {
-            if (await _controller.canGoBack()) _controller.goBack();
-          }),
-          glassIconButton(Icons.arrow_forward, () async {
-            if (await _controller.canGoForward()) {
-              _controller.goForward();
-            }
-          }),
-          glassIconButton(Icons.refresh, () => _controller.reload()),
-        ],
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(88),
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(16),
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                    child: TextField(
-                      controller: _address,
-                      keyboardType: TextInputType.url,
-                      textInputAction: TextInputAction.go,
-                      onSubmitted: _go,
-                      decoration: InputDecoration(
-                        hintText: 'Search or enter URL',
-                        prefixIcon: const Icon(Icons.lock_outline, size: 18),
-                        suffixIcon: IconButton(
-                          icon: const Icon(Icons.arrow_forward),
-                          onPressed: () => _go(_address.text),
-                        ),
-                        isDense: true,
-                        filled: true,
-                        fillColor: glassFill,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          borderSide: BorderSide(color: glassBorder),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          borderSide: BorderSide(color: glassBorder),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          borderSide: BorderSide(
-                            color: Theme.of(context).colorScheme.primary,
-                            width: 1.5,
-                          ),
-                        ),
-                      ),
+          // Address bar sits at the very top (where the "Browser"
+          // title used to be), three-dot menu at its corner.
+          title: ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+              child: TextField(
+                controller: _address,
+                keyboardType: TextInputType.url,
+                textInputAction: TextInputAction.go,
+                onSubmitted: _go,
+                decoration: InputDecoration(
+                  hintText: 'Search or enter URL',
+                  prefixIcon: const Icon(Icons.lock_outline, size: 18),
+                  isDense: true,
+                  filled: true,
+                  fillColor: glassFill,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide(color: glassBorder),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide(color: glassBorder),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide(
+                      color: Theme.of(context).colorScheme.primary,
+                      width: 1.5,
                     ),
                   ),
                 ),
               ),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
-                ),
-                child: Row(
-                  children: [
-                    for (final (label, url) in [
-                      ('YouTube', 'https://www.youtube.com'),
-                      ('Facebook', 'https://www.facebook.com'),
-                      ('Google', 'https://www.google.com'),
-                    ])
-                      Padding(
-                        padding: const EdgeInsets.only(right: 8),
-                        child: ActionChip(
-                          label: Text(label),
-                          backgroundColor: glassFill,
-                          side: BorderSide(color: glassBorder),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                          onPressed: () =>
-                              _controller.loadRequest(Uri.parse(url)),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              if (_progress > 0 && _progress < 1)
-                LinearProgressIndicator(value: _progress),
-            ],
+            ),
           ),
+          actions: [
+            IconButton(
+              tooltip: manager.t('tabs'),
+              onPressed: _showTabs,
+              icon: Badge(
+                label: Text('${_tabs.length}'),
+                child: const Icon(Icons.tab_outlined),
+              ),
+            ),
+            PopupMenuButton<String>(
+              icon: const Icon(Icons.more_vert),
+              onSelected: (v) async {
+                switch (v) {
+                  case 'back':
+                    if (await _controller.canGoBack()) {
+                      _tab.allowNextNav = true;
+                      _controller.goBack();
+                    }
+                  case 'forward':
+                    if (await _controller.canGoForward()) {
+                      _tab.allowNextNav = true;
+                      _controller.goForward();
+                    }
+                  case 'reload':
+                    _tab.allowNextNav = true;
+                    _controller.reload();
+                  case 'newTab':
+                    _newTab();
+                  case 'addBookmark':
+                    if (_currentUrl.isNotEmpty &&
+                        !_bookmarks.contains(_currentUrl)) {
+                      setState(() => _bookmarks.add(_currentUrl));
+                      _saveBookmarks();
+                    }
+                  case 'bookmarks':
+                    _showBookmarks();
+                  case 'copyUrl':
+                    await Clipboard.setData(ClipboardData(text: _currentUrl));
+                  case 'downloadPage':
+                    if (_isVideoPage) {
+                      showVideoQualityPicker(context, _currentUrl);
+                    } else if (_currentUrl.isNotEmpty) {
+                      manager.add(_currentUrl);
+                    }
+                }
+              },
+              itemBuilder: (ctx) => [
+                PopupMenuItem(
+                  value: 'back',
+                  child: ListTile(
+                    leading: const Icon(Icons.arrow_back),
+                    title: Text(manager.t('back')),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'forward',
+                  child: ListTile(
+                    leading: const Icon(Icons.arrow_forward),
+                    title: Text(manager.t('forward')),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'reload',
+                  child: ListTile(
+                    leading: const Icon(Icons.refresh),
+                    title: Text(manager.t('reload')),
+                  ),
+                ),
+                const PopupMenuDivider(),
+                PopupMenuItem(
+                  value: 'newTab',
+                  child: ListTile(
+                    leading: const Icon(Icons.add),
+                    title: Text(manager.t('newTab')),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'addBookmark',
+                  child: ListTile(
+                    leading: const Icon(Icons.bookmark_add_outlined),
+                    title: Text(manager.t('addBookmark')),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'bookmarks',
+                  child: ListTile(
+                    leading: const Icon(Icons.bookmarks_outlined),
+                    title: Text(manager.t('bookmarks')),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'copyUrl',
+                  child: ListTile(
+                    leading: const Icon(Icons.copy),
+                    title: Text(manager.t('copyUrl')),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'downloadPage',
+                  child: ListTile(
+                    leading: const Icon(Icons.download),
+                    title: Text(manager.t('download')),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'adblock',
+                  enabled: false,
+                  child: ListTile(
+                    leading: const Icon(Icons.shield_outlined),
+                    title: Text(
+                      '${manager.t('adBlocker')}: $_blockedAds',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+          bottom: (_tab.progress > 0 && _tab.progress < 1)
+              ? PreferredSize(
+                  preferredSize: const Size.fromHeight(3),
+                  child: LinearProgressIndicator(value: _tab.progress),
+                )
+              : null,
+        ),
+        floatingActionButton: showFab
+            ? FloatingActionButton.extended(
+                onPressed: _onFloatingTap,
+                icon: const Icon(Icons.download),
+                label: Text(
+                  _isVideoPage
+                      ? manager.t('fetchVideo')
+                      : '⬇ ${_tab.media.length}',
+                ),
+              )
+            : null,
+        body: IndexedStack(
+          index: _active,
+          children: [
+            for (final t in _tabs) WebViewWidget(controller: t.controller),
+          ],
         ),
       ),
-      floatingActionButton: showFab
-          ? FloatingActionButton.extended(
-              onPressed: _onFloatingTap,
-              icon: const Icon(Icons.download),
-              label: Text(
-                _isVideoPage ? manager.t('fetchVideo') : '⬇ ${_media.length}',
-              ),
-            )
-          : null,
-      body: WebViewWidget(controller: _controller),
     );
   }
 }
