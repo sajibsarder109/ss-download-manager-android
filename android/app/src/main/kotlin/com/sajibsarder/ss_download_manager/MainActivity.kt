@@ -55,7 +55,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-class MainActivity : FlutterActivity() {
+open class MainActivity : FlutterActivity() {
     private var sharedText: String? = null
     private var channel: MethodChannel? = null
     private var systemChannel: MethodChannel? = null
@@ -90,8 +90,9 @@ class MainActivity : FlutterActivity() {
         val cache = FlutterEngineCache.getInstance()
         cache.get(ENGINE_ID)?.let { return it }
         val engine = FlutterEngine(context)
+        engine.navigationChannel.setInitialRoute(getInitialRoute())
         engine.dartExecutor.executeDartEntrypoint(
-            DartExecutor.DartEntrypoint.createDefault(), getInitialRoute()
+            DartExecutor.DartEntrypoint.createDefault()
         )
         cache.put(ENGINE_ID, engine)
         return engine
