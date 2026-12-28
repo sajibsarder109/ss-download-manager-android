@@ -38,6 +38,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.FlutterEngineCache
+import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -72,12 +74,30 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val PUBLISH_PERMISSION_REQUEST = 1002
+        private const val ENGINE_ID = "ssdm_engine"
         // Headroom so B-frame PTS (which step back by the reorder
         // delay, a few frames) stay >= 0 after the origin shift,
         // applied to BOTH tracks so A/V sync is unchanged. Mirrored
         // as muxPtsShiftUs in lib/main.dart.
         const val MUX_PTS_SHIFT_US = 250_000L
     }
+
+    // One cached engine shared by MainActivity and the translucent
+    // ShareActivity popup, so a download started from the share
+    // popup keeps running in the background after returning to the
+    // sharing app, and opening SSDM later shows the same downloads.
+    override fun provideFlutterEngine(context: Context): FlutterEngine {
+        val cache = FlutterEngineCache.getInstance()
+        cache.get(ENGINE_ID)?.let { return it }
+        val engine = FlutterEngine(context)
+        engine.dartExecutor.executeDartEntrypoint(
+            DartExecutor.DartEntrypoint.createDefault(), getInitialRoute()
+        )
+        cache.put(ENGINE_ID, engine)
+        return engine
+    }
+
+    override fun shouldDestroyEngineWithHost(): Boolean = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -88,6 +108,12 @@ class MainActivity : FlutterActivity() {
                 "getSharedText" -> {
                     result.success(sharedText)
                     sharedText = null
+                }
+                "closePopup" -> {
+                    // Return to the sharing app; the cached engine
+                    // (and any download just started) keeps running.
+                    moveTaskToBack(true)
+                    result.success(true)
                 }
                 else -> result.notImplemented()
             }
@@ -3065,6 +3091,18 @@ private class FastMp4Muxer(
             return intent.getStringExtra(Intent.EXTRA_TEXT)
         }
         return null
+    }
+}
+
+/**
+ * Translucent share target: Share -> SSDM shows only the download
+ * popup over the sharing app (never the main UI). Choosing a
+ * quality starts the download in the background and returns.
+ */
+class ShareActivity : MainActivity() {
+    override fun getInitialRoute(): String {
+        val text = intent?.getStringExtra(Intent.EXTRA_TEXT) ?: ""
+        return "/share?text=" + Uri.encode(text)
     }
 }
 
