@@ -4382,6 +4382,7 @@ class _SsdmAppState extends State<SsdmApp> {
     }
     final go = await showDialog<bool>(
       context: ctx,
+      barrierColor: Colors.transparent,
       builder: (dctx) => GlassDialog(
         icon: const Icon(Icons.download, size: 36),
         title: Text(manager.t('download')),
@@ -5875,6 +5876,7 @@ Future<void> showVideoExtractionError(
   }
   await showDialog<void>(
     context: context,
+    barrierColor: Colors.transparent,
     builder: (ctx) => GlassDialog(
       icon: const Icon(Icons.error_outline, size: 36),
       title: Text(manager.t('failed')),
@@ -5896,6 +5898,7 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
   showDialog(
     context: context,
     barrierDismissible: false,
+    barrierColor: popupMode ? Colors.transparent : null,
     builder: (_) => GlassDialog(
       content: Row(
         children: [
@@ -5926,6 +5929,7 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
   Navigator.pop(context); // loading
   final chosen = await showDialog<VideoFormat>(
     context: context,
+    barrierColor: popupMode ? Colors.transparent : null,
     builder: (ctx) => GlassDialog(
       title: Text(manager.t('chooseQuality')),
       content: SizedBox(
