@@ -60,6 +60,11 @@ open class MainActivity : FlutterActivity() {
     private var channel: MethodChannel? = null
     private var systemChannel: MethodChannel? = null
 
+    // True when this activity attached to the already-running cached
+    // engine (Dart is up, initial route will be ignored); false when
+    // this activity created the engine (cold start, Dart not up yet).
+    private var engineWasCached = false
+
     /** Publish waiting on the API <29 storage-permission answer. */
     private class PendingPublish(
         val id: String?,
@@ -75,6 +80,12 @@ open class MainActivity : FlutterActivity() {
     companion object {
         private const val PUBLISH_PERMISSION_REQUEST = 1002
         private const val ENGINE_ID = "ssdm_engine"
+
+        // The live ShareActivity, if any. The "ssdm/share" handler is
+        // re-registered by whichever activity configured the engine
+        // last, so closePopup cannot rely on `this` being the
+        // ShareActivity; it finishes this instance instead.
+        private var activeShareActivity: ShareActivity? = null
         // Headroom so B-frame PTS (which step back by the reorder
         // delay, a few frames) stay >= 0 after the origin shift,
         // applied to BOTH tracks so A/V sync is unchanged. Mirrored
@@ -88,7 +99,10 @@ open class MainActivity : FlutterActivity() {
     // sharing app, and opening SSDM later shows the same downloads.
     override fun provideFlutterEngine(context: Context): FlutterEngine {
         val cache = FlutterEngineCache.getInstance()
-        cache.get(ENGINE_ID)?.let { return it }
+        cache.get(ENGINE_ID)?.let {
+            engineWasCached = true
+            return it
+        }
         val engine = FlutterEngine(context)
         engine.navigationChannel.setInitialRoute(getInitialRoute() ?: "/")
         engine.dartExecutor.executeDartEntrypoint(
@@ -111,10 +125,25 @@ open class MainActivity : FlutterActivity() {
                     sharedText = null
                 }
                 "closePopup" -> {
-                    // Return to the sharing app; the cached engine
-                    // (and any download just started) keeps running.
-                    moveTaskToBack(true)
-                    result.success(true)
+                    // Finish only ShareActivity so Android returns to
+                    // the sharing app (e.g. YouTube). moveTaskToBack
+                    // could instead bring SSDM's main task forward.
+                    // The cached engine survives (see
+                    // shouldDestroyEngineWithHost), so any download
+                    // just started keeps running in the background.
+                    val share = activeShareActivity
+                    when {
+                        share != null && !share.isFinishing &&
+                            !share.isDestroyed -> {
+                            share.finish()
+                            result.success(true)
+                        }
+                        this@MainActivity is ShareActivity -> {
+                            finish()
+                            result.success(true)
+                        }
+                        else -> result.success(false)
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -358,6 +387,76 @@ open class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        if (this is ShareActivity) {
+            activeShareActivity = this
+            deliverSharedTextIfWarm()
+        } else if (engineWasCached) {
+            // Main UI created over the running engine (e.g. opened
+            // after a share popup finished): Dart may still be in
+            // popup mode, tell it the main UI is in front now. On
+            // cold start Dart has no handler yet and popup mode is
+            // off anyway, so this is warm-only.
+            channel?.invokeMethod("onMainActivityForeground", null)
+        }
+    }
+
+    /**
+     * Warm-start share delivery. Cold start: this activity created
+     * the engine, Dart is not running yet, and the `/share?text=...`
+     * initial route (plus the getSharedText fallback) delivers the
+     * text — pushing onSharedText here would be lost and could
+     * double-deliver. Warm start: the cached engine/Dart is already
+     * running and the initial route is ignored, so without this push
+     * the shared text never reached Dart and no popup appeared.
+     * Clearing [sharedText] stops getSharedText delivering the same
+     * share a second time; Dart also dedupes by URL (SharePopupGate).
+     */
+    private fun deliverSharedTextIfWarm() {
+        if (!engineWasCached) return
+        val text = sharedText ?: return
+        sharedText = null
+        channel?.invokeMethod("onSharedText", text, object : MethodChannel.Result {
+            override fun success(result: Any?) {
+                // No Dart handler yet (engine created moments ago,
+                // app still starting) replies null, and a share with
+                // no URL replies false: keep the text so Dart's
+                // getSharedText fallback can still pick it up.
+                if (result != true) sharedText = text
+            }
+
+            override fun error(
+                errorCode: String,
+                errorMessage: String?,
+                errorDetails: Any?
+            ) {
+                sharedText = text
+            }
+
+            override fun notImplemented() {
+                sharedText = text
+            }
+        })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (this !is ShareActivity) {
+            // Existing MainActivity brought back to the front (its
+            // configureFlutterEngine is not called again): if Dart is
+            // still in share-popup mode, leave it now that the main
+            // UI is actually visible. No-op in Dart otherwise; on
+            // cold start the Dart handler is not registered yet and
+            // the call is simply dropped.
+            channel?.invokeMethod("onMainActivityForeground", null)
+        }
+    }
+
+    override fun onDestroy() {
+        if (activeShareActivity === this) activeShareActivity = null
+        // Engine is cached and shouldDestroyEngineWithHost() is
+        // false, so finishing ShareActivity does not stop Dart or
+        // any download running in it.
+        super.onDestroy()
     }
 
 // FASTMUX-BEGIN
@@ -3080,8 +3179,11 @@ private class FastMp4Muxer(
         setIntent(intent)
         val text = extractSharedText(intent)
         if (text != null) {
-            sharedText = text
-            // Notify Dart side so it can open the Add dialog immediately.
+            if (this is ShareActivity) activeShareActivity = this
+            // Notify Dart side so it can open the popup immediately.
+            // Not kept in sharedText: already delivered, so the
+            // getSharedText fallback must not deliver it again.
+            sharedText = null
             channel?.invokeMethod("onSharedText", text)
         }
     }
