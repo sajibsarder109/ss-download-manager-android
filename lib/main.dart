@@ -4275,7 +4275,14 @@ class GlassDialog extends StatelessWidget {
                 ],
                 if (title != null) ...[
                   DefaultTextStyle(
-                    style: Theme.of(context).textTheme.titleLarge!,
+                    // Popup gradient is always dark: a light-mode
+                    // titleLarge is near-black and unreadable on it.
+                    style: popupMode
+                        ? Theme.of(context)
+                            .textTheme
+                            .titleLarge!
+                            .copyWith(color: Colors.white)
+                        : Theme.of(context).textTheme.titleLarge!,
                     child: title!,
                   ),
                   const SizedBox(height: 16),
@@ -5926,7 +5933,14 @@ Future<void> showVideoExtractionError(
 /// show the quality picker; chosen format goes to the download engine.
 Future<void> showVideoQualityPicker(BuildContext context, String url,
     {Future<void> Function()? onDone}) async {
-  showDialog(
+  // Back during fetching dismisses this dialog (barrierDismissible
+  // only blocks outside taps). Track that: popping again afterwards
+  // would pop the route under it (in popup mode, the transparent
+  // home route) and the picker would then open over a closing
+  // activity. A user dismissal cancels the picker instead.
+  var loadingClosedByUs = false;
+  var loadingDismissedByUser = false;
+  final loadingDialog = showDialog<void>(
     context: context,
     barrierDismissible: false,
     barrierColor: popupMode ? Colors.transparent : null,
@@ -5940,12 +5954,25 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
       ),
     ),
   );
+  loadingDialog.then((_) {
+    if (!loadingClosedByUs) loadingDismissedByUser = true;
+  });
+  void closeLoading() {
+    if (loadingDismissedByUser) return;
+    loadingClosedByUs = true;
+    Navigator.pop(context);
+  }
+
   VideoInfo info;
   try {
     info = await fetchVideoInfo(url);
   } catch (e) {
+    if (loadingDismissedByUser) {
+      await onDone?.call();
+      return;
+    }
     if (context.mounted) {
-      Navigator.pop(context); // loading
+      closeLoading();
       // Popup mode: waits for OK before onDone closes the popup and
       // returns to the sharing app, so the error is actually seen.
       await showVideoExtractionError(context, e);
@@ -5953,11 +5980,11 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
     await onDone?.call();
     return;
   }
-  if (!context.mounted) {
+  if (loadingDismissedByUser || !context.mounted) {
     await onDone?.call();
     return;
   }
-  Navigator.pop(context); // loading
+  closeLoading();
   final chosen = await showDialog<VideoFormat>(
     context: context,
     barrierColor: popupMode ? Colors.transparent : null,
