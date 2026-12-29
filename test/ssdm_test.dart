@@ -960,7 +960,7 @@ media.mp4
     expect(isNewerVersion('1.5.0', '1.5.0'), isFalse);
     expect(isNewerVersion('1.4.9', '1.5.0'), isFalse);
     expect(isNewerVersion('2.0.0', '1.9.9'), isTrue);
-    expect(kAppVersion, '1.5.9');
+    expect(kAppVersion, '1.5.10');
     const assets = [
       UpdateAsset('SSDM-v1.5.1-armeabi-v7a.apk', 'u1', 1),
       UpdateAsset('SSDM-v1.5.1-arm64-v8a.apk', 'u2', 2),
@@ -1386,6 +1386,28 @@ media.mp4
       await tester.pumpAndSettle();
       expect(find.text('boom'), findsNothing);
       expect(completed, isTrue);
+    });
+
+    testWidgets('popup dialog title stays white in light mode',
+        (tester) async {
+      popupMode = true;
+      addTearDown(() => popupMode = false);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: glassTheme(Brightness.light),
+          home: const Scaffold(
+            body: GlassDialog(
+              title: Text('Choose quality'),
+              content: Text('body'),
+            ),
+          ),
+        ),
+      );
+      final titleContext = tester.element(find.text('Choose quality'));
+      expect(
+        DefaultTextStyle.of(titleContext).style.color,
+        Colors.white,
+      );
     });
 
     testWidgets('main-UI extraction error stays a SnackBar', (tester) async {
