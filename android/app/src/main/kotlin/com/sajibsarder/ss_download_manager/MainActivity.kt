@@ -3203,6 +3203,11 @@ private class FastMp4Muxer(
  * quality starts the download in the background and returns.
  */
 class ShareActivity : MainActivity() {
+    // Transparent Flutter surface so the sharing app (e.g. YouTube)
+    // stays visible behind the popup instead of a black screen.
+    override fun getBackgroundMode(): BackgroundMode =
+        BackgroundMode.transparent
+
     override fun getInitialRoute(): String {
         val text = intent?.getStringExtra(Intent.EXTRA_TEXT) ?: ""
         return "/share?text=" + Uri.encode(text)
