@@ -8,7 +8,7 @@ import 'dart:convert';
 import 'dart:io';
 
 /// Keep in sync with pubspec.yaml version (without +build).
-const String kAppVersion = '1.5.6';
+const String kAppVersion = '1.5.7';
 
 const String kUpdateRepo = 'sajibsarder109/ss-download-manager-android';
 

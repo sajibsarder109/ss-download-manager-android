@@ -906,6 +906,7 @@ const Map<String, Map<String, String>> kStrings = {
     'openFile': 'Open file',
     'properties': 'Properties',
     'close': 'Close',
+    'ok': 'OK',
     'queued': 'Queued',
     'downloading': 'Downloading',
     'paused': 'Paused',
@@ -1028,6 +1029,7 @@ const Map<String, Map<String, String>> kStrings = {
     'openFile': 'ফাইল খুলুন',
     'properties': 'বিবরণ',
     'close': 'বন্ধ করুন',
+    'ok': 'ঠিক আছে',
     'queued': 'অপেক্ষায়',
     'downloading': 'ডাউনলোড হচ্ছে',
     'paused': 'থামানো',
@@ -3892,6 +3894,24 @@ final navigatorKey = GlobalKey<NavigatorState>();
 bool popupMode = false;
 String? pendingShareUrl;
 
+/// Guards against one share being delivered twice (cold-start
+/// `/share` route, warm-start `onSharedText`, `getSharedText`
+/// fallback) and stacking two popups for the same link. A different
+/// link may still open its own popup; the same link can be shared
+/// again once its popup has closed ([end]).
+class SharePopupGate {
+  final Set<String> _active = {};
+
+  /// True if [url] may open a popup now (and marks it active).
+  bool tryBegin(String url) => _active.add(url);
+
+  void end(String url) => _active.remove(url);
+
+  bool isActive(String url) => _active.contains(url);
+}
+
+final sharePopupGate = SharePopupGate();
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final route = WidgetsBinding.instance.platformDispatcher.defaultRouteName;
@@ -4275,6 +4295,19 @@ class _SsdmAppState extends State<SsdmApp> {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) _handleSharePopup(url);
           });
+          // Ack: Kotlin keeps the text for the getSharedText
+          // fallback unless Dart confirms it took the share (e.g.
+          // engine warm but this handler not registered yet).
+          return true;
+        }
+        return false;
+      } else if (call.method == 'onMainActivityForeground') {
+        // The main UI is in front again (e.g. opened after a share
+        // popup finished). Leave popup mode only now, so HomePage
+        // never flashes over the sharing app while the popup closes.
+        if (popupMode) {
+          popupMode = false;
+          manager.refreshUi();
         }
       }
     });
@@ -4299,11 +4332,23 @@ class _SsdmAppState extends State<SsdmApp> {
   }
 
   Future<void> _closePopup() async {
-    popupMode = false;
-    manager.refreshUi();
+    // Keep popupMode on while ShareActivity finishes: clearing it
+    // here rebuilt HomePage in the still-visible popup window (main
+    // UI flash over the sharing app). Kotlin finishes ShareActivity
+    // (cached engine + any download just started keep running) and
+    // sends onMainActivityForeground when the main UI next comes to
+    // the front, which is what clears popupMode. Only clear it here
+    // if there was no ShareActivity to finish, so the main UI can
+    // never get stuck transparent.
+    var closed = false;
     try {
-      await shareChannel.invokeMethod<bool>('closePopup');
+      closed =
+          await shareChannel.invokeMethod<bool>('closePopup') ?? false;
     } catch (_) {}
+    if (!closed && popupMode) {
+      popupMode = false;
+      manager.refreshUi();
+    }
   }
 
   /// Popup over the sharing app: quality picker for video links,
@@ -4311,6 +4356,18 @@ class _SsdmAppState extends State<SsdmApp> {
   /// download starts in the background and we return to that app;
   /// the main SSDM UI is never shown.
   Future<void> _handleSharePopup(String url) async {
+    // One share can arrive via the cold-start route and again via
+    // onSharedText/getSharedText; only the first delivery opens a
+    // popup for that link.
+    if (!sharePopupGate.tryBegin(url)) return;
+    try {
+      await _handleSharePopupInner(url);
+    } finally {
+      sharePopupGate.end(url);
+    }
+  }
+
+  Future<void> _handleSharePopupInner(String url) async {
     final ctx = navigatorKey.currentContext;
     if (ctx == null) return;
     if (isVideoPageUrl(url)) {
@@ -5802,6 +5859,36 @@ Future<void> showTorrentDialog(BuildContext context, String url) async {
   }
 }
 
+/// Show a video-extraction failure. In share-popup mode this must be
+/// a dialog the user dismisses with OK: a SnackBar followed by the
+/// popup closing immediately (returning to the sharing app) was
+/// effectively silent. In the main UI the SnackBar stays, since the
+/// app remains in front. The returned future completes only after
+/// the dialog is dismissed in popup mode, so callers close the
+/// popup after the user has seen the error.
+Future<void> showVideoExtractionError(
+    BuildContext context, Object error) async {
+  if (!popupMode) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text('$error')));
+    return;
+  }
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => GlassDialog(
+      icon: const Icon(Icons.error_outline, size: 36),
+      title: Text(manager.t('failed')),
+      content: Text('$error'),
+      actions: [
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: Text(manager.t('ok')),
+        ),
+      ],
+    ),
+  );
+}
+
 /// Fetch formats for a YouTube/Facebook (or generic video) page URL and
 /// show the quality picker; chosen format goes to the download engine.
 Future<void> showVideoQualityPicker(BuildContext context, String url,
@@ -5825,7 +5912,9 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
   } catch (e) {
     if (context.mounted) {
       Navigator.pop(context); // loading
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      // Popup mode: waits for OK before onDone closes the popup and
+      // returns to the sharing app, so the error is actually seen.
+      await showVideoExtractionError(context, e);
     }
     await onDone?.call();
     return;
