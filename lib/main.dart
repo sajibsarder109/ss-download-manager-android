@@ -4221,7 +4221,7 @@ class GlassDialog extends StatelessWidget {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final scheme = Theme.of(context).colorScheme;
-    return Dialog(
+    final dialog = Dialog(
       backgroundColor: Colors.transparent,
       elevation: 0,
       insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
@@ -4232,16 +4232,40 @@ class GlassDialog extends StatelessWidget {
           child: Container(
             constraints: const BoxConstraints(maxWidth: 560),
             decoration: BoxDecoration(
-              color: scheme.surface.withValues(alpha: dark ? 0.62 : 0.72),
+              // Share popup: the popup itself is solid (app-theme
+              // gradient) so text stays readable; only the area
+              // outside it is transparent over the sharing app.
+              color: popupMode
+                  ? null
+                  : scheme.surface.withValues(alpha: dark ? 0.62 : 0.72),
+              gradient: popupMode
+                  ? const LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        Color(0xFF0D1B3E),
+                        Color(0xFF1B2A6B),
+                        Color(0xFF3B1D6E),
+                      ],
+                    )
+                  : null,
               borderRadius: BorderRadius.circular(24),
               border: Border.all(
-                color: dark
-                    ? Colors.white.withValues(alpha: 0.22)
-                    : Colors.white.withValues(alpha: 0.70),
+                color: popupMode
+                    ? Colors.white.withValues(alpha: 0.35)
+                    : dark
+                        ? Colors.white.withValues(alpha: 0.22)
+                        : Colors.white.withValues(alpha: 0.70),
               ),
             ),
             padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
-            child: Column(
+            child: DefaultTextStyle.merge(
+              style: popupMode ? const TextStyle(color: Colors.white) : null,
+              child: IconTheme.merge(
+                data: popupMode
+                    ? const IconThemeData(color: Colors.white)
+                    : const IconThemeData(),
+                child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -4266,12 +4290,19 @@ class GlassDialog extends StatelessWidget {
                     children: actions!,
                   ),
                 ],
-              ],
+                ],
+                ),
+              ),
             ),
           ),
         ),
       ),
     );
+    // Popup sits on a solid dark gradient: force dark theme inside
+    // so list tiles/buttons stay readable in light mode too.
+    return popupMode
+        ? Theme(data: glassTheme(Brightness.dark), child: dialog)
+        : dialog;
   }
 }
 
