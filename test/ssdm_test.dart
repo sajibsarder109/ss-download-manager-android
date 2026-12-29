@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+// Same material import as lib/main.dart (deprecated on newer Flutter).
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ss_download_manager/main.dart';
 import 'package:ss_download_manager/update_checker.dart';
@@ -957,7 +960,7 @@ media.mp4
     expect(isNewerVersion('1.5.0', '1.5.0'), isFalse);
     expect(isNewerVersion('1.4.9', '1.5.0'), isFalse);
     expect(isNewerVersion('2.0.0', '1.9.9'), isTrue);
-    expect(kAppVersion, '1.5.6');
+    expect(kAppVersion, '1.5.7');
     const assets = [
       UpdateAsset('SSDM-v1.5.1-armeabi-v7a.apk', 'u1', 1),
       UpdateAsset('SSDM-v1.5.1-arm64-v8a.apk', 'u2', 2),
@@ -1332,6 +1335,78 @@ media.mp4
       final failedRound = DownloadItem.fromJson(failed.toJson());
       expect(failedRound.needsPublishing, isTrue);
       expect(failedRound.publishError, 'No space left on device');
+    });
+  });
+
+  group('share popup (v1.5.6 audit fixes)', () {
+    test('SharePopupGate dedupes one share, allows re-share after close',
+        () {
+      final gate = SharePopupGate();
+      const url = 'https://youtu.be/dQw4w9WgXcQ';
+      // Cold-start route delivery wins; warm onSharedText /
+      // getSharedText delivering the same link again is dropped.
+      expect(gate.tryBegin(url), isTrue);
+      expect(gate.tryBegin(url), isFalse);
+      expect(gate.isActive(url), isTrue);
+      // A different link may still open its own popup.
+      expect(gate.tryBegin('https://example.com/file.zip'), isTrue);
+      gate.end('https://example.com/file.zip');
+      // After the popup closes, sharing the same link again works.
+      gate.end(url);
+      expect(gate.isActive(url), isFalse);
+      expect(gate.tryBegin(url), isTrue);
+    });
+
+    testWidgets('popup extraction error is a dialog that waits for OK',
+        (tester) async {
+      popupMode = true;
+      addTearDown(() => popupMode = false);
+      var completed = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showVideoExtractionError(ctx, 'boom')
+                    .then((_) => completed = true),
+                child: const Text('go'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('go'));
+      await tester.pumpAndSettle();
+      // Error is visible and the caller (which closes the popup and
+      // returns to the sharing app) has not been released yet.
+      expect(find.text('boom'), findsOneWidget);
+      expect(find.text('OK'), findsOneWidget);
+      expect(completed, isFalse);
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      expect(find.text('boom'), findsNothing);
+      expect(completed, isTrue);
+    });
+
+    testWidgets('main-UI extraction error stays a SnackBar', (tester) async {
+      popupMode = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showVideoExtractionError(ctx, 'boom'),
+                child: const Text('go'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('go'));
+      await tester.pump();
+      expect(find.byType(SnackBar), findsOneWidget);
+      expect(find.text('boom'), findsOneWidget);
+      expect(find.text('OK'), findsNothing);
     });
   });
 }
