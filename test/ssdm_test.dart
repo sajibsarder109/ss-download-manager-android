@@ -960,7 +960,7 @@ media.mp4
     expect(isNewerVersion('1.5.0', '1.5.0'), isFalse);
     expect(isNewerVersion('1.4.9', '1.5.0'), isFalse);
     expect(isNewerVersion('2.0.0', '1.9.9'), isTrue);
-    expect(kAppVersion, '1.5.7');
+    expect(kAppVersion, '1.5.8');
     const assets = [
       UpdateAsset('SSDM-v1.5.1-armeabi-v7a.apk', 'u1', 1),
       UpdateAsset('SSDM-v1.5.1-arm64-v8a.apk', 'u2', 2),
