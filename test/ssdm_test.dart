@@ -960,7 +960,7 @@ media.mp4
     expect(isNewerVersion('1.5.0', '1.5.0'), isFalse);
     expect(isNewerVersion('1.4.9', '1.5.0'), isFalse);
     expect(isNewerVersion('2.0.0', '1.9.9'), isTrue);
-    expect(kAppVersion, '1.5.10');
+    expect(kAppVersion, '1.5.11');
     const assets = [
       UpdateAsset('SSDM-v1.5.1-armeabi-v7a.apk', 'u1', 1),
       UpdateAsset('SSDM-v1.5.1-arm64-v8a.apk', 'u2', 2),
@@ -1408,6 +1408,77 @@ media.mp4
         DefaultTextStyle.of(titleContext).style.color,
         Colors.white,
       );
+    });
+
+    test('OnceGuard fires exactly once (onDone / dialog pop guard)', () {
+      final guard = OnceGuard();
+      expect(guard.fired, isFalse);
+      // First path to end the picker/dialog wins...
+      expect(guard.tryFire(), isTrue);
+      expect(guard.fired, isTrue);
+      // ...late fetch completion, error path and double-taps do not
+      // fire again (which would close a newer popup / pop home).
+      expect(guard.tryFire(), isFalse);
+      expect(guard.tryFire(), isFalse);
+      // Each dialog/picker gets its own guard.
+      expect(OnceGuard().tryFire(), isTrue);
+    });
+
+    testWidgets('double-tap on extraction error OK keeps home route',
+        (tester) async {
+      popupMode = true;
+      addTearDown(() => popupMode = false);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showVideoExtractionError(ctx, 'boom'),
+                child: const Text('go'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('go'));
+      await tester.pumpAndSettle();
+      expect(find.text('OK'), findsOneWidget);
+      // Second tap lands during the exit animation; without the
+      // popped guard it would pop the home route too.
+      await tester.tap(find.text('OK'));
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.tap(find.text('OK'), warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect(find.text('boom'), findsNothing);
+      expect(find.text('go'), findsOneWidget);
+    });
+
+    testWidgets('double-tap on torrent Cancel keeps home route',
+        (tester) async {
+      popupMode = true;
+      addTearDown(() => popupMode = false);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () =>
+                    showTorrentDialog(ctx, 'magnet:?xt=urn:btih:abc'),
+                child: const Text('go'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('go'));
+      await tester.pumpAndSettle();
+      expect(find.text('Cancel'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.tap(find.text('Cancel'), warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect(find.text('Cancel'), findsNothing);
+      expect(find.text('go'), findsOneWidget);
     });
 
     testWidgets('main-UI extraction error stays a SnackBar', (tester) async {
