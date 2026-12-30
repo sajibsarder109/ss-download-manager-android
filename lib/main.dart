@@ -3912,6 +3912,23 @@ class SharePopupGate {
 
 final sharePopupGate = SharePopupGate();
 
+/// Once-only guard: the first [tryFire] returns true, every later
+/// call returns false. Used so a dialog's completion callback (e.g.
+/// closing the share popup) and a dialog pop happen exactly once,
+/// even when several paths race to trigger them (user dismissal,
+/// late async completion, double-tap during the exit animation).
+class OnceGuard {
+  bool _fired = false;
+
+  bool get fired => _fired;
+
+  bool tryFire() {
+    if (_fired) return false;
+    _fired = true;
+    return true;
+  }
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final route = WidgetsBinding.instance.platformDispatcher.defaultRouteName;
@@ -4409,7 +4426,18 @@ class _SsdmAppState extends State<SsdmApp> {
     final ctx = navigatorKey.currentContext;
     if (ctx == null) return;
     if (isVideoPageUrl(url)) {
-      await showVideoQualityPicker(ctx, url, onDone: _closePopup);
+      await showVideoQualityPicker(ctx, url, onDone: () async {
+        // Release the dedupe gate when the popup closes, not when
+        // this future returns: after a back-dismissal the fetch may
+        // still be running, and re-sharing the same link must open
+        // a fresh popup instead of being gate-blocked into a
+        // transparent zombie. Duplicate deliveries of one share all
+        // arrive at share time, before any dismissal, so this does
+        // not reopen the double-popup path. The finally in
+        // _handleSharePopup ends the gate again (idempotent).
+        sharePopupGate.end(url);
+        await _closePopup();
+      });
       return;
     }
     if (url.toLowerCase().startsWith('magnet:') ||
@@ -4418,6 +4446,9 @@ class _SsdmAppState extends State<SsdmApp> {
       await _closePopup();
       return;
     }
+    // Popped guard: a double-tap during the exit animation must not
+    // pop the route under the dialog as well.
+    final popped = OnceGuard();
     final go = await showDialog<bool>(
       context: ctx,
       barrierColor: Colors.transparent,
@@ -4427,13 +4458,17 @@ class _SsdmAppState extends State<SsdmApp> {
         content: Text(url, maxLines: 3, overflow: TextOverflow.ellipsis),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(dctx, false),
+            onPressed: () {
+              if (popped.tryFire()) Navigator.pop(dctx, false);
+            },
             child: Text(manager.t('cancel')),
           ),
           FilledButton.icon(
             icon: const Icon(Icons.download),
             label: Text(manager.t('download')),
-            onPressed: () => Navigator.pop(dctx, true),
+            onPressed: () {
+              if (popped.tryFire()) Navigator.pop(dctx, true);
+            },
           ),
         ],
       ),
@@ -5858,24 +5893,34 @@ Future<bool> downloadAndInstallUpdate(
 
 Future<void> showTorrentDialog(BuildContext context, String url) async {
   final isMagnet = url.toLowerCase().startsWith('magnet:');
+  // Popped guard: a double-tap during the exit animation must not
+  // pop the route under the dialog as well.
+  final popped = OnceGuard();
   final choice = await showDialog<String>(
     context: context,
+    barrierColor: popupMode ? Colors.transparent : null,
     builder: (ctx) => GlassDialog(
       icon: const Icon(Icons.swap_horiz, size: 36),
       title: Text(manager.t('torrentTitle')),
       content: Text(manager.t('torrentBody')),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(ctx),
+          onPressed: () {
+            if (popped.tryFire()) Navigator.pop(ctx);
+          },
           child: Text(manager.t('cancel')),
         ),
         if (!isMagnet)
           TextButton(
-            onPressed: () => Navigator.pop(ctx, 'file'),
+            onPressed: () {
+              if (popped.tryFire()) Navigator.pop(ctx, 'file');
+            },
             child: Text(manager.t('downloadTorrentFile')),
           ),
         FilledButton(
-          onPressed: () => Navigator.pop(ctx, 'app'),
+          onPressed: () {
+            if (popped.tryFire()) Navigator.pop(ctx, 'app');
+          },
           child: Text(manager.t('openTorrentApp')),
         ),
       ],
@@ -5912,6 +5957,9 @@ Future<void> showVideoExtractionError(
         .showSnackBar(SnackBar(content: Text('$error')));
     return;
   }
+  // Popped guard: a double-tap during the exit animation must not
+  // pop the route under the dialog as well.
+  final popped = OnceGuard();
   await showDialog<void>(
     context: context,
     barrierColor: Colors.transparent,
@@ -5921,7 +5969,9 @@ Future<void> showVideoExtractionError(
       content: Text('$error'),
       actions: [
         FilledButton(
-          onPressed: () => Navigator.pop(ctx),
+          onPressed: () {
+            if (popped.tryFire()) Navigator.pop(ctx);
+          },
           child: Text(manager.t('ok')),
         ),
       ],
@@ -5940,6 +5990,18 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
   // activity. A user dismissal cancels the picker instead.
   var loadingClosedByUs = false;
   var loadingDismissedByUser = false;
+  // onDone (closing the share popup) must run exactly once for this
+  // picker, whichever path ends it: user dismissal of the loading
+  // dialog, fetch error, empty formats, or a quality/Cancel choice.
+  // Firing it immediately on dismissal returns the user to the
+  // sharing app at once instead of leaving a transparent activity
+  // blocking touches until the fetch settles; the guard stops a
+  // late fetch completion from closing a newer popup.
+  final doneGuard = OnceGuard();
+  Future<void> fireDone() async {
+    if (doneGuard.tryFire()) await onDone?.call();
+  }
+
   final loadingDialog = showDialog<void>(
     context: context,
     barrierDismissible: false,
@@ -5955,7 +6017,12 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
     ),
   );
   loadingDialog.then((_) {
-    if (!loadingClosedByUs) loadingDismissedByUser = true;
+    if (!loadingClosedByUs) {
+      loadingDismissedByUser = true;
+      // Return to the sharing app now; do not wait for the fetch.
+      // Its late result is ignored below and fireDone is once-only.
+      unawaited(fireDone());
+    }
   });
   void closeLoading() {
     if (loadingDismissedByUser) return;
@@ -5968,7 +6035,7 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
     info = await fetchVideoInfo(url);
   } catch (e) {
     if (loadingDismissedByUser) {
-      await onDone?.call();
+      await fireDone();
       return;
     }
     if (context.mounted) {
@@ -5977,14 +6044,31 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
       // returns to the sharing app, so the error is actually seen.
       await showVideoExtractionError(context, e);
     }
-    await onDone?.call();
+    await fireDone();
     return;
   }
   if (loadingDismissedByUser || !context.mounted) {
-    await onDone?.call();
+    await fireDone();
     return;
   }
   closeLoading();
+  if (info.formats.isEmpty) {
+    // A picker with only Cancel would look broken; use the same
+    // extraction-error path as a failed fetch.
+    if (context.mounted) {
+      await showVideoExtractionError(
+        context,
+        VideoExtractException(
+          'No downloadable formats were found for this video.',
+        ),
+      );
+    }
+    await fireDone();
+    return;
+  }
+  // Popped guard: a double-tap during the exit animation must not
+  // pop the route under the dialog as well.
+  final popped = OnceGuard();
   final chosen = await showDialog<VideoFormat>(
     context: context,
     barrierColor: popupMode ? Colors.transparent : null,
@@ -6012,14 +6096,18 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
                   if (est != null) return Text('~${formatBytes(est)}');
                   return null;
                 }(),
-                onTap: () => Navigator.pop(ctx, f),
+                onTap: () {
+                  if (popped.tryFire()) Navigator.pop(ctx, f);
+                },
               ),
           ],
         ),
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(ctx),
+          onPressed: () {
+            if (popped.tryFire()) Navigator.pop(ctx);
+          },
           child: Text(manager.t('cancel')),
         ),
       ],
@@ -6040,7 +6128,7 @@ Future<void> showVideoQualityPicker(BuildContext context, String url,
       extractorSource: info.extractor,
     );
   }
-  await onDone?.call();
+  await fireDone();
 }
 
 // ---------------------------------------------------------------------------
