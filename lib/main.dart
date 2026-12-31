@@ -5714,15 +5714,12 @@ class SettingsPage extends StatelessWidget {
 // In-app updates (GitHub releases, public repo, no login)
 // ---------------------------------------------------------------------------
 
-/// Auto check on launch: at most once a day, silent when up to date,
-/// offline, or the API fails. Only a real newer release shows a dialog.
+/// Auto check on launch, silent when up to date, offline, or the API
+/// fails. A newer release shows the update popup unless snoozed:
+/// "Later" snoozes 3 days, the cross (✕) 7 days (a still newer
+/// release breaks the snooze). Manual check always shows.
 Future<void> maybeAutoCheckUpdates(BuildContext context) async {
   try {
-    final prefs = await SharedPreferences.getInstance();
-    final last = prefs.getInt('lastUpdateCheckMs') ?? 0;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - last < const Duration(days: 1).inMilliseconds) return;
-    await prefs.setInt('lastUpdateCheckMs', now);
     if (!context.mounted) return;
     await checkForUpdates(context, manual: false);
   } catch (_) {
@@ -5743,27 +5740,59 @@ Future<void> checkForUpdates(
   UpdateInfo info;
   try {
     info = await fetchLatestRelease();
-  } catch (_) {
-    if (manual) snack(manager.t('updateFailed'));
+  } catch (e) {
+    // Never claim "latest version" on failure: show the exact error.
+    if (manual) snack('${manager.t('updateFailed')} ($e)');
     return;
   }
   if (!isNewerVersion(info.version, kAppVersion)) {
     if (manual) snack('${manager.t('upToDate')} (v$kAppVersion)');
     return;
   }
+  if (!manual) {
+    final prefs = await SharedPreferences.getInstance();
+    final show = shouldShowUpdatePopup(
+      nowMs: DateTime.now().millisecondsSinceEpoch,
+      snoozeUntilMs: prefs.getInt('updateSnoozeUntilMs') ?? 0,
+      snoozedVersion: prefs.getString('updateSnoozeVersion') ?? '',
+      latestVersion: info.version,
+    );
+    if (!show) return;
+  }
   if (!context.mounted) return;
-  await showUpdateDialog(context, info);
+  final action = await showUpdateDialog(context, info);
+  if (action == 'later' || action == 'cross') {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(
+      'updateSnoozeUntilMs',
+      DateTime.now().millisecondsSinceEpoch +
+          Duration(days: updateSnoozeDays(action!)).inMilliseconds,
+    );
+    await prefs.setString('updateSnoozeVersion', info.version);
+  }
 }
 
-Future<void> showUpdateDialog(BuildContext context, UpdateInfo info) async {
+Future<String?> showUpdateDialog(BuildContext context, UpdateInfo info) async {
   var downloading = false;
   var progress = -1.0;
-  await showDialog<void>(
+  return showDialog<String>(
     context: context,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setState) => GlassDialog(
         icon: const Icon(Icons.system_update, size: 36),
-        title: Text('${manager.t('updateAvailable')}: v${info.version}'),
+        title: Row(
+          children: [
+            Expanded(
+              child: Text('${manager.t('updateAvailable')}: v${info.version}'),
+            ),
+            IconButton(
+              icon: const Icon(Icons.close),
+              tooltip: manager.t('close'),
+              onPressed:
+                  downloading ? null : () => Navigator.pop(ctx, 'cross'),
+            ),
+          ],
+        ),
         content: ConstrainedBox(
           constraints: const BoxConstraints(maxHeight: 320),
           child: SingleChildScrollView(
@@ -5795,7 +5824,8 @@ Future<void> showUpdateDialog(BuildContext context, UpdateInfo info) async {
         ),
         actions: [
           TextButton(
-            onPressed: downloading ? null : () => Navigator.pop(ctx),
+            onPressed:
+                downloading ? null : () => Navigator.pop(ctx, 'later'),
             child: Text(manager.t('updateLater')),
           ),
           FilledButton.icon(

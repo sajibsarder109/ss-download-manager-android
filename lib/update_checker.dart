@@ -8,7 +8,7 @@ import 'dart:convert';
 import 'dart:io';
 
 /// Keep in sync with pubspec.yaml version (without +build).
-const String kAppVersion = '1.5.11';
+const String kAppVersion = '1.5.12';
 
 const String kUpdateRepo = 'sajibsarder109/ss-download-manager-android';
 
@@ -196,4 +196,21 @@ Future<void> downloadUpdateApk(
   } finally {
     client.close(force: true);
   }
+}
+
+
+/// Update popup snooze rule (Sajib, 2026-12-31): tapping "Later"
+/// hides the popup for 3 days, tapping the cross (✕) for 7 days.
+/// A newer release than the snoozed one shows again immediately.
+/// Manual "Check for updates" always shows, ignoring the snooze.
+int updateSnoozeDays(String action) => action == 'cross' ? 7 : 3;
+
+bool shouldShowUpdatePopup({
+  required int nowMs,
+  required int snoozeUntilMs,
+  required String snoozedVersion,
+  required String latestVersion,
+}) {
+  if (nowMs >= snoozeUntilMs) return true;
+  return isNewerVersion(latestVersion, snoozedVersion);
 }
