@@ -960,7 +960,22 @@ media.mp4
     expect(isNewerVersion('1.5.0', '1.5.0'), isFalse);
     expect(isNewerVersion('1.4.9', '1.5.0'), isFalse);
     expect(isNewerVersion('2.0.0', '1.9.9'), isTrue);
-    expect(kAppVersion, '1.5.11');
+    expect(kAppVersion, '1.5.12');
+    // Update popup snooze: Later 3 days, cross 7 days, newer breaks it.
+    expect(updateSnoozeDays('later'), 3);
+    expect(updateSnoozeDays('cross'), 7);
+    expect(
+        shouldShowUpdatePopup(
+            nowMs: 100, snoozeUntilMs: 50, snoozedVersion: '1.5.12', latestVersion: '1.5.13'),
+        isTrue);
+    expect(
+        shouldShowUpdatePopup(
+            nowMs: 100, snoozeUntilMs: 200, snoozedVersion: '1.5.13', latestVersion: '1.5.13'),
+        isFalse);
+    expect(
+        shouldShowUpdatePopup(
+            nowMs: 100, snoozeUntilMs: 200, snoozedVersion: '1.5.13', latestVersion: '1.5.14'),
+        isTrue);
     const assets = [
       UpdateAsset('SSDM-v1.5.1-armeabi-v7a.apk', 'u1', 1),
       UpdateAsset('SSDM-v1.5.1-arm64-v8a.apk', 'u2', 2),
